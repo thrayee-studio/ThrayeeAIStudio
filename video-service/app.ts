@@ -1,5 +1,4 @@
 import express, { type ErrorRequestHandler } from "express";
-import Database from "better-sqlite3";
 import { fileTypeFromBuffer, fileTypeFromFile } from "file-type";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { constants, mkdirSync } from "node:fs";
@@ -10,6 +9,7 @@ import type { VideoJobStatus } from "../server/types.js";
 import type { VideoWorkerSubmission } from "../server/video-processing.js";
 import type { VideoRenderer } from "./ffmpeg.js";
 import type { WanVideoInput, WanVideoProvider } from "./runpod.js";
+import type { DatabaseClient } from "../server/database-client.js";
 
 const storageKeySchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine((value) => value !== "." && value !== "..");
 const presetSchema = z.enum(["instagram-reels", "youtube-shorts", "youtube-video", "square"]);
@@ -21,6 +21,12 @@ const settingsSchema = z.object({
   contrast: z.number().min(0.5).max(1.5),
   saturation: z.number().min(0.5).max(1.5),
   musicVolume: z.number().min(0).max(1),
+  voiceoverVolume: z.number().min(0).max(1),
+  includeSourceAudio: z.boolean(),
+  sourceAudioVolume: z.number().min(0).max(1),
+  cleanAudio: z.boolean(),
+  normalizeAudio: z.boolean(),
+  subtitleSrt: z.string().max(24_000),
   textOverlay: z.string().max(180),
   textPosition: z.enum(["top", "center", "bottom"]),
   includeBrandLogo: z.boolean(),
@@ -38,6 +44,7 @@ const renderSubmissionSchema = z.object({
       endSeconds: z.number().min(0.25).max(600),
     }).strict()).min(1).max(8),
     musicStorageKey: storageKeySchema.nullable(),
+    voiceoverStorageKey: storageKeySchema.nullable(),
     logoStorageKey: storageKeySchema.nullable(),
     settings: settingsSchema,
   }).strict(),
@@ -53,7 +60,9 @@ const renderSubmissionSchema = z.object({
       context.addIssue({ code: "custom", path: ["input", "clips", index], message: "Fade clips must be at least one second." });
     }
   }
-  if (job.input.musicStorageKey === job.outputKey || job.input.logoStorageKey === job.outputKey) {
+  if (job.input.musicStorageKey === job.outputKey
+    || job.input.voiceoverStorageKey === job.outputKey
+    || job.input.logoStorageKey === job.outputKey) {
     context.addIssue({ code: "custom", path: ["outputKey"], message: "Output storage must not overwrite an input asset." });
   }
 });
@@ -96,7 +105,7 @@ interface WorkerJobRow {
 }
 
 interface VideoServiceOptions {
-  database: Database.Database;
+  database: DatabaseClient;
   storagePath: string;
   token: string;
   renderer?: VideoRenderer;
@@ -118,7 +127,7 @@ function secureEqual(left: string, right: string): boolean {
   return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
-export function createVideoServiceApp({
+export async function createVideoServiceApp({
   database,
   storagePath,
   token,
@@ -141,7 +150,7 @@ export function createVideoServiceApp({
     throw new Error("Video worker retry and concurrency limits must be positive whole numbers.");
   }
   mkdirSync(storageDirectory, { recursive: true });
-  database.exec(`
+  database.exec?.(`
     CREATE TABLE IF NOT EXISTS video_worker_jobs (
       id TEXT PRIMARY KEY NOT NULL,
       type TEXT NOT NULL CHECK (type IN ('render', 'image-to-video')),
@@ -168,7 +177,7 @@ export function createVideoServiceApp({
     );
     CREATE INDEX IF NOT EXISTS video_worker_logs_job_idx ON video_worker_logs(job_id, created_at);
   `);
-  database.pragma("foreign_keys = ON");
+  if (database.pragma) database.pragma("foreign_keys = ON");
 
   app.disable("x-powered-by");
   app.use((request, response, next) => {
@@ -184,10 +193,10 @@ export function createVideoServiceApp({
   app.use(express.json({ limit: "2mb" }));
 
   const resolveKey = (key: string) => path.join(storageDirectory, key);
-  const getJob = (id: string) => database.prepare("SELECT * FROM video_worker_jobs WHERE id = ?")
+  const getJob = async (id: string) => await database.prepare("SELECT * FROM video_worker_jobs WHERE id = ?")
     .get(id) as WorkerJobRow | undefined;
-  const log = (id: string, level: "info" | "warning" | "error", message: string) => {
-    database.prepare(`
+  const log = async (id: string, level: "info" | "warning" | "error", message: string) => {
+    await database.prepare(`
       INSERT INTO video_worker_logs (id, job_id, level, message, created_at) VALUES (?, ?, ?, ?, ?)
     `).run(randomUUID(), id, level, message.slice(0, 1000), new Date().toISOString());
   };
@@ -196,12 +205,12 @@ export function createVideoServiceApp({
   const enqueue = (id: string) => {
     if (queue.includes(id) || active.has(id)) return;
     queue.push(id);
-    void drain();
+    void drain().catch((error: unknown) => console.error("Video queue drain failed:", error));
   };
-  const updateProgress = (id: string, progress: number, message?: string) => {
-    database.prepare("UPDATE video_worker_jobs SET progress = ?, updated_at = ? WHERE id = ?")
+  const updateProgress = async (id: string, progress: number, message?: string) => {
+    await database.prepare("UPDATE video_worker_jobs SET progress = ?, updated_at = ? WHERE id = ?")
       .run(Math.max(0, Math.min(99, Math.trunc(progress))), new Date().toISOString(), id);
-    if (message) log(id, "info", message);
+    if (message) await log(id, "info", message);
   };
 
   const validateOutput = async (job: WorkerJobRow) => {
@@ -239,10 +248,10 @@ export function createVideoServiceApp({
         preset: submission.input.preset,
       };
       remoteId = await generationProvider.submit(request);
-      database.prepare(`
+      await database.prepare(`
         UPDATE video_worker_jobs SET remote_job_id = ?, status = 'running', progress = 5, updated_at = ? WHERE id = ?
       `).run(remoteId, new Date().toISOString(), job.id);
-      log(job.id, "info", `Submitted to the configured ${generationProvider.model} RunPod endpoint.`);
+      await log(job.id, "info", `Submitted to the configured ${generationProvider.model} RunPod endpoint.`);
     }
     const deadline = Date.now() + 30 * 60 * 1000;
     while (Date.now() < deadline) {
@@ -262,41 +271,41 @@ export function createVideoServiceApp({
         }
         await unlink(resolveKey(job.output_key)).catch(() => undefined);
         await writeFile(resolveKey(job.output_key), bytes, { flag: "wx" });
-        database.prepare(`
+        await database.prepare(`
           UPDATE video_worker_jobs SET model_name = ?, model_version = ? WHERE id = ?
         `).run(output.modelName ?? generationProvider.model, output.modelVersion ?? null, job.id);
         return;
       }
-      updateProgress(job.id, remote.status === "running" ? 30 : 10);
+      await updateProgress(job.id, remote.status === "running" ? 30 : 10);
       await new Promise((resolve) => setTimeout(resolve, 2_500));
     }
     throw new VideoWorkerError(504, "Image-to-video generation exceeded the 30-minute worker timeout.");
   };
 
-  const scheduleRetry = (id: string, attempt: number, message: string) => {
+  const scheduleRetry = async (id: string, attempt: number, message: string) => {
     const delay = Math.min(30_000, 1_000 * 2 ** Math.max(0, attempt - 1));
-    database.prepare(`
+    await database.prepare(`
       UPDATE video_worker_jobs SET status = 'queued', error_message = ?, remote_job_id = NULL, updated_at = ? WHERE id = ?
     `).run(message, new Date().toISOString(), id);
-    log(id, "warning", `Attempt ${attempt} failed; retry scheduled.`);
+    await log(id, "warning", `Attempt ${attempt} failed; retry scheduled.`);
     setTimeout(() => enqueue(id), delay);
   };
   const processJob = async (id: string) => {
-    const job = getJob(id);
+    const job = await getJob(id);
     if (!job || !["queued", "running"].includes(job.status)) return;
     const submission = jobSubmissionSchema.parse(JSON.parse(job.request_json)) as VideoWorkerSubmission;
     if (submission.type === "render" && !renderer) {
       const message = "FFmpeg renderer is not configured. Install FFmpeg on the separate video worker.";
-      database.prepare("UPDATE video_worker_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?")
+      await database.prepare("UPDATE video_worker_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?")
         .run(message, new Date().toISOString(), id);
-      log(id, "error", message);
+      await log(id, "error", message);
       return;
     }
     if (submission.type === "image-to-video" && !generationProvider?.configured) {
       const message = "Image-to-video generation is disabled. Configure VIDEO_RUNPOD_API_KEY and VIDEO_RUNPOD_ENDPOINT_ID on the worker.";
-      database.prepare("UPDATE video_worker_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?")
+      await database.prepare("UPDATE video_worker_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?")
         .run(message, new Date().toISOString(), id);
-      log(id, "error", message);
+      await log(id, "error", message);
       return;
     }
     const resumesRemoteGeneration = submission.type === "image-to-video" && Boolean(job.remote_job_id);
@@ -304,44 +313,44 @@ export function createVideoServiceApp({
     if (attempt > retryLimit) {
       const message = "Video job exhausted its configured attempt limit during worker recovery.";
       const now = new Date().toISOString();
-      database.prepare(`
+      await database.prepare(`
         UPDATE video_worker_jobs SET status = 'failed', error_message = ?, completed_at = ?, updated_at = ? WHERE id = ?
       `).run(message, now, now, id);
-      log(id, "error", message);
+      await log(id, "error", message);
       return;
     }
-    database.prepare(`
+    await database.prepare(`
       UPDATE video_worker_jobs SET status = 'running', attempt_count = ?, error_message = NULL, updated_at = ? WHERE id = ?
     `).run(attempt, new Date().toISOString(), id);
-    log(id, "info", submission.type === "render" ? "FFmpeg render started on the video worker." : "Image-to-video generation started.");
+    await log(id, "info", submission.type === "render" ? "FFmpeg render started on the video worker." : "Image-to-video generation started.");
     try {
       if (submission.type === "render" && renderer) {
-        await renderer.render(submission, (value, message) => updateProgress(id, value, message));
+        await renderer.render(submission,  async(value, message) => await updateProgress(id, value, message));
       } else if (submission.type === "image-to-video") {
         await runGeneration(job, submission);
       }
-      const latest = getJob(id);
+      const latest = await getJob(id);
       if (!latest) throw new VideoWorkerError(404, "Video worker job disappeared during processing.");
       await validateOutput(latest);
       const now = new Date().toISOString();
-      database.prepare(`
+      await database.prepare(`
         UPDATE video_worker_jobs SET status = 'completed', progress = 100, error_message = NULL,
           completed_at = ?, updated_at = ? WHERE id = ?
       `).run(now, now, id);
-      log(id, "info", "MP4 output verified and ready for review.");
+      await log(id, "info", "MP4 output verified and ready for review.");
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : "Video processing failed unexpectedly.");
-      const latest = getJob(id);
+      const latest = await getJob(id);
       if (latest && latest.attempt_count < retryLimit) {
         await unlink(resolveKey(latest.output_key)).catch(() => undefined);
-        scheduleRetry(id, latest.attempt_count, message);
+        await scheduleRetry(id, latest.attempt_count, message);
         return;
       }
       const now = new Date().toISOString();
-      database.prepare(`
+      await database.prepare(`
         UPDATE video_worker_jobs SET status = 'failed', error_message = ?, updated_at = ?, completed_at = ? WHERE id = ?
       `).run(message.slice(0, 1000), now, now, id);
-      log(id, "error", message);
+      await log(id, "error", message);
     }
   };
   const drain = async () => {
@@ -349,19 +358,21 @@ export function createVideoServiceApp({
       const id = queue.shift();
       if (!id || active.has(id)) continue;
       active.add(id);
-      void processJob(id).finally(() => {
+      void processJob(id).catch((error: unknown) => {
+        console.error("Video job processing failed:", error);
+      }).finally(() => {
         active.delete(id);
-        void drain();
+        void drain().catch((error: unknown) => console.error("Video queue drain failed:", error));
       });
     }
   };
-  for (const row of database.prepare("SELECT id FROM video_worker_jobs WHERE status IN ('queued', 'running')").all() as Array<{ id: string }>) {
+  for (const row of await database.prepare("SELECT id FROM video_worker_jobs WHERE status IN ('queued', 'running')").all() as Array<{ id: string }>) {
     enqueue(row.id);
   }
 
   app.get("/health", async (_request, response, next) => {
     try {
-      database.prepare("SELECT 1").get();
+      await database.prepare("SELECT 1").get();
       await access(storageDirectory, constants.R_OK | constants.W_OK);
       response.json({ status: "ok" });
     } catch (error) {
@@ -384,27 +395,27 @@ export function createVideoServiceApp({
   app.post("/v1/jobs", async (request, response) => {
     const parsed = jobSubmissionSchema.safeParse(request.body);
     if (!parsed.success) throw new VideoWorkerError(400, "Provide valid video job input.");
-    const existing = getJob(parsed.data.id);
+    const existing = await getJob(parsed.data.id);
     const requestJson = JSON.stringify(parsed.data);
     if (existing) {
       if (existing.request_json !== requestJson) throw new VideoWorkerError(409, "That video job ID is already in use.");
       response.status(200).json({ id: existing.id, status: existing.status });
       return;
     }
-    const queued = database.prepare("SELECT COUNT(*) AS count FROM video_worker_jobs WHERE status IN ('queued', 'running')")
+    const queued = await database.prepare("SELECT COUNT(*) AS count FROM video_worker_jobs WHERE status IN ('queued', 'running')")
       .get() as { count: number };
     if (queued.count >= 100) throw new VideoWorkerError(429, "Video worker queue is full. Try again after a job completes.");
     const now = new Date().toISOString();
-    database.prepare(`
+    await database.prepare(`
       INSERT INTO video_worker_jobs (id, type, status, progress, attempt_count, request_json, output_key, created_at, updated_at)
       VALUES (?, ?, 'queued', 0, 0, ?, ?, ?, ?)
     `).run(parsed.data.id, parsed.data.type, requestJson, parsed.data.outputKey, now, now);
-    log(parsed.data.id, "info", "Video job accepted into the persistent worker queue.");
-    enqueue(parsed.data.id);
+    await log(parsed.data.id, "info", "Video job accepted into the persistent worker queue.");
+    await enqueue(parsed.data.id);
     response.status(202).json({ id: parsed.data.id, status: "queued" });
   });
-  app.get("/v1/jobs/:jobId", (request, response) => {
-    const job = getJob(request.params.jobId);
+  app.get("/v1/jobs/:jobId",  async(request, response) => {
+    const job = await getJob(request.params.jobId);
     if (!job) throw new VideoWorkerError(404, "Video job not found.");
     response.json({
       id: job.id,
@@ -417,23 +428,23 @@ export function createVideoServiceApp({
       modelVersion: job.model_version ?? undefined,
     });
   });
-  app.get("/v1/jobs/:jobId/logs", (request, response) => {
-    if (!getJob(request.params.jobId)) throw new VideoWorkerError(404, "Video job not found.");
-    response.json(database.prepare(`
+  app.get("/v1/jobs/:jobId/logs", async (request, response) => {
+    if (!await getJob(request.params.jobId)) throw new VideoWorkerError(404, "Video job not found.");
+    response.json(await database.prepare(`
       SELECT id, level, message, created_at AS createdAt
       FROM video_worker_logs WHERE job_id = ? ORDER BY created_at
     `).all(request.params.jobId));
   });
-  app.post("/v1/jobs/:jobId/retry", (request, response) => {
-    const job = getJob(request.params.jobId);
+  app.post("/v1/jobs/:jobId/retry", async (request, response) => {
+    const job = await getJob(request.params.jobId);
     if (!job) throw new VideoWorkerError(404, "Video job not found.");
     if (job.status !== "failed") throw new VideoWorkerError(409, "Only failed video jobs can be retried.");
-    database.prepare(`
+    await database.prepare(`
       UPDATE video_worker_jobs SET status = 'queued', progress = 0, attempt_count = 0,
         remote_job_id = NULL, error_message = NULL, completed_at = NULL, updated_at = ? WHERE id = ?
     `).run(new Date().toISOString(), job.id);
-    log(job.id, "info", "Retry requested by the studio.");
-    enqueue(job.id);
+    await log(job.id, "info", "Retry requested by the studio.");
+    await enqueue(job.id);
     response.json({ id: job.id, status: "queued" });
   });
 

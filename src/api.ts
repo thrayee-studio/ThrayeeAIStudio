@@ -1,5 +1,7 @@
 import type {
   AuthUser,
+  AudioStudioCapabilities,
+  AudioTranscriptionRecord,
   ApprovalCenterData,
   AssetReviewItem,
   BrandSettings,
@@ -23,6 +25,13 @@ import type {
   ProjectCategory,
   ProjectActivity,
   ProjectStatus,
+  SocialAccount,
+  SocialPost,
+  SocialPostContent,
+  SocialProvider,
+  SocialProviderCapability,
+  SocialPublishingAnalytics,
+  SocialPublicationJob,
   VideoAsset,
   VideoGenerationSettings,
   VideoJob,
@@ -30,6 +39,7 @@ import type {
   VideoRenderSettings,
   VideoStudioCapabilities,
 } from "../server/types";
+import type { TtsVoiceId } from "../server/audio-ai";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { credentials: "same-origin", ...init });
@@ -181,6 +191,39 @@ export const api = {
     uploadFiles<VideoAsset[]>(`/api/video/projects/${projectId}/clips`, files, onProgress),
   uploadVideoMusic: (projectId: string, file: File, onProgress: (progress: number) => void) =>
     uploadSingleFile<VideoAsset[]>(`/api/video/projects/${projectId}/music`, "file", file, onProgress),
+  getAudioStudioCapabilities: () => request<AudioStudioCapabilities>("/api/video/audio/status"),
+  uploadVideoVoiceover: (projectId: string, file: File, onProgress: (progress: number) => void) =>
+    uploadSingleFile<VideoAsset[]>(`/api/video/projects/${projectId}/voiceovers/upload`, "file", file, onProgress),
+  generateVideoVoiceover: (projectId: string, values: { text: string; voice: TtsVoiceId; speed: number; style: string }) =>
+    request<VideoAsset>(`/api/video/projects/${projectId}/voiceovers/generate`, jsonPost(values)),
+  transcribeVideoAudio: (projectId: string, values: { assetId: string; language?: string }) =>
+    request<AudioTranscriptionRecord>(`/api/video/projects/${projectId}/transcriptions`, jsonPost(values)),
+  listVideoTranscriptions: (projectId: string) =>
+    request<AudioTranscriptionRecord[]>(`/api/video/projects/${projectId}/transcriptions`),
+  getSocialCapabilities: () => request<SocialProviderCapability[]>("/api/social/status"),
+  listSocialAccounts: () => request<SocialAccount[]>("/api/social/accounts"),
+  startSocialOAuth: (provider: SocialProvider) =>
+    request<{ authorizationUrl: string; expiresAt: string }>(`/api/social/accounts/${provider}/oauth`, jsonPost({})),
+  disconnectSocialAccount: (accountId: string) =>
+    request<{ ok: boolean }>(`/api/social/accounts/${accountId}`, { method: "DELETE" }),
+  listSocialPosts: () => request<SocialPost[]>("/api/social/posts"),
+  createSocialPost: (values: {
+    accountId: string;
+    content: SocialPostContent;
+    scheduledAt: string | null;
+    idempotencyKey: string;
+  }) => request<SocialPost>("/api/social/posts", jsonPost(values)),
+  updateSocialPost: (postId: string, values: { content: SocialPostContent; scheduledAt: string | null }) =>
+    request<SocialPost>(`/api/social/posts/${postId}`, { ...jsonPost(values), method: "PATCH" }),
+  approveSocialPost: (postId: string) =>
+    request<SocialPost>(`/api/social/posts/${postId}/approve`, jsonPost({})),
+  queueSocialPost: (postId: string, idempotencyKey: string) =>
+    request<SocialPublicationJob>(`/api/social/posts/${postId}/publish`, jsonPost({ idempotencyKey })),
+  listSocialJobs: () => request<SocialPublicationJob[]>("/api/social/jobs"),
+  getSocialAnalytics: () => request<SocialPublishingAnalytics>("/api/social/analytics"),
+  getAdminSocialAnalytics: () => request<SocialPublishingAnalytics>("/api/social/admin/analytics"),
+  processSocialJob: (jobId: string) =>
+    request<SocialPublicationJob>(`/api/social/jobs/${jobId}/process`, jsonPost({})),
   createVideoRenderJob: (projectId: string, values: VideoRenderSettings) =>
     request<VideoJob>(`/api/video/projects/${projectId}/jobs/render`, jsonPost(values)),
   createImageToVideoJob: (projectId: string, values: VideoGenerationSettings) =>

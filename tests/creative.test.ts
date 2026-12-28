@@ -10,6 +10,7 @@ import Database from "better-sqlite3";
 import request from "supertest";
 import { createApp } from "../server/app";
 import { createDatabase } from "../server/db";
+import { adaptSqliteDatabase } from "./sqlite-database-adapter";
 import { createLocalStorageAdapter } from "../server/storage";
 import {
   OpenAiCompatibleTextProvider,
@@ -20,12 +21,13 @@ import {
 const root = mkdtempSync(path.join(tmpdir(), "thrayee-creative-test-"));
 const storagePath = path.join(root, "storage");
 const database: Database.Database = createDatabase(path.join(root, "creative.sqlite"));
+const appDatabase = adaptSqliteDatabase(database);
 const storage = createLocalStorageAdapter(storagePath);
 const setupToken = "creative-test-setup-secret-at-least-32-characters";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=", "base64");
 const secondPng = Buffer.concat([png, Buffer.from([0])]);
 const noProviderApp = createApp({
-  database,
+  database: appDatabase,
   storagePath,
   storage,
   maxUploadBytes: 1024 * 1024,
@@ -281,7 +283,7 @@ test("manages exact brand defaults, verified logo, approved images, templates, c
   assert.equal(ready.body.status, "ready");
 
   const generationApp = createApp({
-    database,
+    database: appDatabase,
     storagePath,
     storage,
     maxUploadBytes: 1024 * 1024,

@@ -1,5 +1,4 @@
 import express, { type ErrorRequestHandler } from "express";
-import Database from "better-sqlite3";
 import { fileTypeFromBuffer } from "file-type";
 import { imageSize } from "image-size";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -9,6 +8,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { MaskStroke, PhotoEnhancementSettings, PhotoJobStage } from "../server/types.js";
 import type { GpuPipelineInput, GpuPipelineOutput, RunpodProvider } from "./runpod.js";
+import type { DatabaseClient } from "../server/database-client.js";
 
 const maxImageBytes = 50 * 1024 * 1024;
 const maxImagePixels = 150_000_000;
@@ -50,7 +50,7 @@ const gpuJobInput = z.object({
 });
 
 interface GpuServiceOptions {
-  database: Database.Database;
+  database: DatabaseClient;
   storagePath: string;
   token: string;
   provider?: RunpodProvider;
@@ -107,7 +107,7 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-export function createGpuServiceApp({
+export async function createGpuServiceApp({
   database,
   storagePath,
   token,
@@ -130,7 +130,7 @@ export function createGpuServiceApp({
   }
   mkdirSync(storageDirectory, { recursive: true });
 
-  database.exec(`
+  database.exec?.(`
     CREATE TABLE IF NOT EXISTS gpu_jobs (
       id TEXT PRIMARY KEY NOT NULL,
       stage TEXT NOT NULL CHECK (stage IN ('analysis', 'cleaning')),
@@ -167,11 +167,7 @@ export function createGpuServiceApp({
     );
     CREATE INDEX IF NOT EXISTS gpu_job_logs_job_idx ON gpu_job_logs(job_id, created_at);
   `);
-  const jobColumns = database.pragma("table_info(gpu_jobs)") as Array<{ name: string }>;
-  if (!jobColumns.some((column) => column.name === "request_hash")) {
-    database.exec("ALTER TABLE gpu_jobs ADD COLUMN request_hash TEXT");
-  }
-  database.pragma("foreign_keys = ON");
+  if (database.pragma) database.pragma("foreign_keys = ON");
 
   app.disable("x-powered-by");
   app.use((request, response, next) => {
@@ -200,10 +196,10 @@ export function createGpuServiceApp({
     maskSha256: mask ? createHash("sha256").update(mask).digest("hex") : null,
   })).digest("hex");
 
-  const getJob = (id: string) => database.prepare("SELECT * FROM gpu_jobs WHERE id = ?")
+  const getJob = async (id: string) => await database.prepare("SELECT * FROM gpu_jobs WHERE id = ?")
     .get(id) as GpuJobRow | undefined;
-  const log = (id: string, level: "info" | "warning" | "error", message: string) => {
-    database.prepare(`
+  const log = async (id: string, level: "info" | "warning" | "error", message: string) => {
+    await database.prepare(`
       INSERT INTO gpu_job_logs (id, job_id, level, message, created_at) VALUES (?, ?, ?, ?, ?)
     `).run(randomUUID(), id, level, message.slice(0, 1000), new Date().toISOString());
   };
@@ -257,7 +253,7 @@ export function createGpuServiceApp({
   const enqueue = (id: string) => {
     if (queue.includes(id) || active.has(id)) return;
     queue.push(id);
-    void drain();
+    void drain().catch((error: unknown) => console.error("GPU queue drain failed:", error));
   };
 
   const persistOutputs = async (job: GpuJobRow, output: GpuPipelineOutput) => {
@@ -314,57 +310,57 @@ export function createGpuServiceApp({
       const columns: Record<string, { key: string; mimeType: string }> = {};
       for (const file of saved) columns[file.role] = { key: file.key, mimeType: file.mimeType };
       const now = new Date().toISOString();
-      database.transaction(() => {
+      await database.transaction(async () => {
         for (const [role, file] of Object.entries(columns)) {
           const keyColumn = role === "analysis" ? "analysis_key" : role === "mask" ? "mask_key" : "processed_key";
           const mimeColumn = role === "analysis" ? "analysis_mime_type" : role === "mask" ? "mask_mime_type" : "processed_mime_type";
-          database.prepare(`UPDATE gpu_jobs SET ${keyColumn} = ?, ${mimeColumn} = ? WHERE id = ?`)
+          await database.prepare(`UPDATE gpu_jobs SET ${keyColumn} = ?, ${mimeColumn} = ? WHERE id = ?`)
             .run(file.key, file.mimeType, job.id);
         }
-        database.prepare(`
+        await database.prepare(`
           UPDATE gpu_jobs SET status = 'completed', model_name = ?, model_version = ?,
             error_message = NULL, completed_at = ?, updated_at = ? WHERE id = ?
         `).run(output.modelName ?? null, output.modelVersion ?? null, now, now, job.id);
       })();
-      log(job.id, "info", `${job.stage === "analysis" ? "Analysis and mask" : "Cleaning"} artifacts stored.`);
+      await log(job.id, "info", `${job.stage === "analysis" ? "Analysis and mask" : "Cleaning"} artifacts stored.`);
     } catch (error) {
       await Promise.all(saved.map((file) => unlink(getPath(file.key)).catch(() => undefined)));
       throw error;
     }
   };
 
-  const scheduleRetry = (id: string, attempt: number, message: string) => {
+  const scheduleRetry = async (id: string, attempt: number, message: string) => {
     const delay = Math.min(30_000, 1_000 * (2 ** Math.max(0, attempt - 1)));
-    database.prepare(`
+    await database.prepare(`
       UPDATE gpu_jobs SET status = 'queued', error_message = ?, remote_job_id = NULL, updated_at = ? WHERE id = ?
     `).run(message, new Date().toISOString(), id);
-    log(id, "warning", `Attempt ${attempt} failed; retry scheduled.`);
+    await log(id, "warning", `Attempt ${attempt} failed; retry scheduled.`);
     setTimeout(() => enqueue(id), delay);
   };
 
   const processJob = async (id: string) => {
-    const job = getJob(id);
+    const job = await getJob(id);
     if (!job || !["queued", "running"].includes(job.status)) return;
     if (!provider?.configured) {
       const message = "RunPod is not configured. Set RUNPOD_API_KEY and RUNPOD_ENDPOINT_ID on the GPU service.";
-      database.prepare(`
+      await database.prepare(`
         UPDATE gpu_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
       `).run(message, new Date().toISOString(), id);
-      log(id, "error", message);
+      await log(id, "error", message);
       return;
     }
     if (!job.remote_job_id && job.attempt_count >= retryLimit) {
       const message = "GPU job exhausted its configured attempt limit during worker recovery.";
-      database.prepare(`
+      await database.prepare(`
         UPDATE gpu_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
       `).run(message, new Date().toISOString(), id);
-      log(id, "error", message);
+      await log(id, "error", message);
       return;
     }
     try {
       let remoteJobId = job.remote_job_id;
       if (!remoteJobId) {
-        database.prepare(`
+        await database.prepare(`
           UPDATE gpu_jobs SET status = 'running', attempt_count = attempt_count + 1,
             error_message = NULL, updated_at = ? WHERE id = ?
         `).run(new Date().toISOString(), id);
@@ -383,10 +379,10 @@ export function createGpuServiceApp({
           instructions: pipelineInstructions,
         };
         remoteJobId = await provider.submit(input);
-        database.prepare(`
+        await database.prepare(`
           UPDATE gpu_jobs SET remote_job_id = ?, status = 'running', updated_at = ? WHERE id = ?
         `).run(remoteJobId, new Date().toISOString(), id);
-        log(id, "info", "Submitted to the configured on-demand RunPod endpoint.");
+        await log(id, "info", "Submitted to the configured on-demand RunPod endpoint.");
       }
       const deadline = Date.now() + 30 * 60 * 1000;
       while (Date.now() < deadline) {
@@ -397,7 +393,7 @@ export function createGpuServiceApp({
           return;
         }
         if (remote.status === "failed") throw new GpuServiceError(502, remote.error || "RunPod processing failed.");
-        database.prepare(`
+        await database.prepare(`
           UPDATE gpu_jobs SET status = ?, updated_at = ? WHERE id = ?
         `).run(remote.status, new Date().toISOString(), id);
         await new Promise((resolve) => setTimeout(resolve, 2_000));
@@ -405,15 +401,15 @@ export function createGpuServiceApp({
       throw new GpuServiceError(504, "GPU processing exceeded the 30-minute service timeout.");
     } catch (error) {
       const message = redactSecrets(error instanceof Error ? error.message : "GPU processing failed unexpectedly.");
-      const current = getJob(id);
+      const current = await getJob(id);
       if (current && current.attempt_count < retryLimit) {
-        scheduleRetry(id, current.attempt_count, message);
+        await scheduleRetry(id, current.attempt_count, message);
         return;
       }
-      database.prepare(`
+      await database.prepare(`
         UPDATE gpu_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
       `).run(message, new Date().toISOString(), id);
-      log(id, "error", message);
+      await log(id, "error", message);
     }
   };
 
@@ -422,20 +418,22 @@ export function createGpuServiceApp({
       const id = queue.shift();
       if (!id || active.has(id)) continue;
       active.add(id);
-      void processJob(id).finally(() => {
+      void processJob(id).catch((error: unknown) => {
+        console.error("GPU job processing failed:", error);
+      }).finally(() => {
         active.delete(id);
-        void drain();
+        void drain().catch((error: unknown) => console.error("GPU queue drain failed:", error));
       });
     }
   };
 
-  for (const row of database.prepare("SELECT id FROM gpu_jobs WHERE status = 'queued' OR status = 'running'").all() as Array<{ id: string }>) {
+  for (const row of await database.prepare("SELECT id FROM gpu_jobs WHERE status = 'queued' OR status = 'running'").all() as Array<{ id: string }>) {
     enqueue(row.id);
   }
 
   app.get("/health", async (_request, response, next) => {
     try {
-      database.prepare("SELECT 1").get();
+      await database.prepare("SELECT 1").get();
       await access(storageDirectory, constants.R_OK | constants.W_OK);
       response.json({ status: "ok", providerConfigured: Boolean(provider?.configured) });
     } catch (error) {
@@ -455,7 +453,7 @@ export function createGpuServiceApp({
     const fingerprint = requestFingerprint(parsed.data, original, mask);
     const releaseSubmissionLock = await lockSubmission(parsed.data.id);
     try {
-    const existing = getJob(parsed.data.id);
+    const existing = await getJob(parsed.data.id);
     if (existing) {
       let existingFingerprint = existing.request_hash;
       if (!existingFingerprint) {
@@ -469,7 +467,7 @@ export function createGpuServiceApp({
             settings: JSON.parse(existing.settings_json) as Record<string, unknown>,
             maskEdits: JSON.parse(existing.mask_edits_json) as unknown[],
           }, storedOriginal, storedMask);
-          database.prepare("UPDATE gpu_jobs SET request_hash = ? WHERE id = ?").run(existingFingerprint, existing.id);
+          await database.prepare("UPDATE gpu_jobs SET request_hash = ? WHERE id = ?").run(existingFingerprint, existing.id);
         } catch {
           throw new GpuServiceError(409, "That GPU job ID cannot be safely matched to the existing job.");
         }
@@ -510,7 +508,7 @@ export function createGpuServiceApp({
         await saveBuffer(maskInputKey, mask);
         maskSaved = true;
       }
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO gpu_jobs (
           id, stage, status, input_key, mask_input_key, source_mime_type, file_name,
           settings_json, mask_edits_json, request_hash, created_at, updated_at
@@ -520,8 +518,8 @@ export function createGpuServiceApp({
         path.basename(parsed.data.fileName.replace(/\\/g, "/")), JSON.stringify(parsed.data.settings),
         JSON.stringify(parsed.data.maskEdits), fingerprint, now, now,
       );
-      log(parsed.data.id, "info", `${parsed.data.stage === "analysis" ? "Analysis" : "Cleaning"} job accepted.`);
-      enqueue(parsed.data.id);
+      await log(parsed.data.id, "info", `${parsed.data.stage === "analysis" ? "Analysis" : "Cleaning"} job accepted.`);
+      await enqueue(parsed.data.id);
     } catch (error) {
       if (inputSaved) await unlink(getPath(inputKey)).catch(() => undefined);
       if (maskSaved && maskInputKey) await unlink(getPath(maskInputKey)).catch(() => undefined);
@@ -533,8 +531,8 @@ export function createGpuServiceApp({
     }
   });
 
-  app.get("/v1/jobs/:jobId", (request, response) => {
-    const job = getJob(request.params.jobId);
+  app.get("/v1/jobs/:jobId",  async(request, response) => {
+    const job = await getJob(request.params.jobId);
     if (!job) throw new GpuServiceError(404, "GPU job not found.");
     const assets: string[] = [];
     if (job.analysis_key) assets.push("analysis");
@@ -551,7 +549,7 @@ export function createGpuServiceApp({
   });
 
   app.get("/v1/jobs/:jobId/assets/:role", async (request, response) => {
-    const job = getJob(request.params.jobId);
+    const job = await getJob(request.params.jobId);
     if (!job) throw new GpuServiceError(404, "GPU job not found.");
     const columns: Record<string, { key: string | null; mimeType: string | null }> = {
       analysis: { key: job.analysis_key, mimeType: job.analysis_mime_type },
@@ -564,25 +562,25 @@ export function createGpuServiceApp({
     response.send(await readFile(getPath(asset.key)));
   });
 
-  app.get("/v1/jobs/:jobId/logs", (request, response) => {
-    if (!getJob(request.params.jobId)) throw new GpuServiceError(404, "GPU job not found.");
-    const logs = database.prepare(`
+  app.get("/v1/jobs/:jobId/logs", async (request, response) => {
+    if (!await getJob(request.params.jobId)) throw new GpuServiceError(404, "GPU job not found.");
+    const logs = await database.prepare(`
       SELECT id, level, message, created_at AS createdAt
       FROM gpu_job_logs WHERE job_id = ? ORDER BY created_at
     `).all(request.params.jobId);
     response.json(logs);
   });
 
-  app.post("/v1/jobs/:jobId/retry", (request, response) => {
-    const job = getJob(request.params.jobId);
+  app.post("/v1/jobs/:jobId/retry", async (request, response) => {
+    const job = await getJob(request.params.jobId);
     if (!job) throw new GpuServiceError(404, "GPU job not found.");
     if (job.status !== "failed") throw new GpuServiceError(409, "Only failed GPU jobs can be retried.");
-    database.prepare(`
+    await database.prepare(`
       UPDATE gpu_jobs SET status = 'queued', error_message = NULL, remote_job_id = NULL,
         attempt_count = 0, updated_at = ? WHERE id = ?
     `).run(new Date().toISOString(), job.id);
-    log(job.id, "info", "Retry requested by the studio.");
-    enqueue(job.id);
+    await log(job.id, "info", "Retry requested by the studio.");
+    await enqueue(job.id);
     response.json({ id: job.id, status: "queued" });
   });
 

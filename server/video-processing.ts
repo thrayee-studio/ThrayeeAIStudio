@@ -15,8 +15,9 @@ export type VideoWorkerSubmission =
       input: {
         clips: Array<{ storageKey: string; sourceType: "video" | "image"; startSeconds: number; endSeconds: number }>;
         musicStorageKey: string | null;
+        voiceoverStorageKey: string | null;
         logoStorageKey: string | null;
-        settings: Omit<VideoRenderSettings, "clips" | "musicAssetId">;
+        settings: Omit<VideoRenderSettings, "clips" | "musicAssetId" | "voiceoverAssetId">;
       };
     }
   | {

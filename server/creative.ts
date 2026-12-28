@@ -1,5 +1,4 @@
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from "express";
-import Database from "better-sqlite3";
 import { rateLimit } from "express-rate-limit";
 import multer from "multer";
 import { fileTypeFromBuffer } from "file-type";
@@ -23,6 +22,7 @@ import type {
   MarketingCampaign,
 } from "./types.js";
 import type { StorageAdapter } from "./storage.js";
+import type { DatabaseClient } from "./database-client.js";
 import { createAssetReview, setProjectWorkflowStatus } from "./review-store.js";
 import { logActivity } from "./activity.js";
 
@@ -227,7 +227,7 @@ export function createTextGenerationProviderFromEnv(): TextGenerationProvider | 
 }
 
 interface CreativeRouteOptions {
-  database: Database.Database;
+  database: DatabaseClient;
   storage: StorageAdapter;
   stagingDirectory: string;
   requireAuth: RequestHandler;
@@ -276,11 +276,11 @@ export function createCreativeRouter({
   });
   router.use(requireAuth);
 
-  const ensureBrand = (ownerId: string) => {
+  const ensureBrand = async (ownerId: string) => {
     const now = new Date().toISOString();
-    database.prepare("INSERT OR IGNORE INTO brand_settings (owner_id, updated_at) VALUES (?, ?)")
+    await database.prepare("INSERT IGNORE INTO brand_settings (owner_id, updated_at) VALUES (?, ?)")
       .run(ownerId, now);
-    return database.prepare(`
+    return await database.prepare(`
       SELECT owner_id AS ownerId, brand_name AS brandName, logo_storage_key AS logoStorageKey,
         primary_color AS primaryColor, secondary_color AS secondaryColor, accent_color AS accentColor,
         background_color AS backgroundColor, font_family AS fontFamily, phone, email, website,
@@ -303,8 +303,8 @@ export function createCreativeRouter({
     standardCta: String(row.standardCta),
     updatedAt: String(row.updatedAt),
   });
-  const validateProject = (projectId: string, ownerId: string) => {
-    const project = database.prepare(`
+  const validateProject = async (projectId: string, ownerId: string) => {
+    const project = await database.prepare(`
       SELECT id, name, category, location, description FROM projects
       WHERE id = ? AND owner_id = ? AND archived_at IS NULL
     `).get(projectId, ownerId) as {
@@ -313,31 +313,31 @@ export function createCreativeRouter({
     if (!project) throw new CreativeApiError(404, "Active project not found.");
     return project;
   };
-  const validateImageRefs = (projectId: string, ownerId: string, refs: CreativeImageRef[]) => {
+  const validateImageRefs = async (projectId: string, ownerId: string, refs: CreativeImageRef[]) => {
     for (const ref of refs) {
       const exists = ref.sourceType === "approved"
-        ? database.prepare(`
+        ? await database.prepare(`
             SELECT 1 FROM processing_jobs j
             JOIN projects p ON p.id = j.project_id
             WHERE j.id = ? AND j.project_id = ? AND p.owner_id = ?
               AND j.stage = 'cleaning' AND j.status = 'completed'
               AND j.approval_status = 'approved' AND j.result_storage_key IS NOT NULL
           `).get(ref.id, projectId, ownerId)
-        : database.prepare(`
+        : await database.prepare(`
             SELECT 1 FROM media m JOIN projects p ON p.id = m.project_id
             WHERE m.id = ? AND m.project_id = ? AND p.owner_id = ?
           `).get(ref.id, projectId, ownerId);
       if (!exists) throw new CreativeApiError(400, "Each selected photo must belong to this project and meet its approval requirement.");
     }
   };
-  const validateTemplate = (templateId: string | null, format: CreativeFormat, ownerId: string) => {
+  const validateTemplate = async (templateId: string | null, format: CreativeFormat, ownerId: string) => {
     if (!templateId) return;
     const builtIn = builtInTemplates.find((template) => template.id === templateId);
     if (builtIn) {
       if (builtIn.format !== format) throw new CreativeApiError(400, "The selected template does not match this creative format.");
       return;
     }
-    const row = database.prepare("SELECT format FROM creative_templates WHERE id = ? AND owner_id = ?")
+    const row = await database.prepare("SELECT format FROM creative_templates WHERE id = ? AND owner_id = ?")
       .get(templateId, ownerId) as { format: CreativeFormat } | undefined;
     if (!row) throw new CreativeApiError(404, "Creative template not found.");
     if (row.format !== format) throw new CreativeApiError(400, "The selected template does not match this creative format.");
@@ -419,12 +419,12 @@ export function createCreativeRouter({
     imageRefs: JSON.parse(String(row.imageRefsJson)) as CreativeImageRef[],
     layout: JSON.parse(String(row.layoutJson)) as CreativeLayout,
   });
-  const ensureCampaignRevision = (
+  const ensureCampaignRevision = async (
     campaignId: string,
     ownerId: string,
     snapshot: Record<string, unknown>,
-  ): { id: string; revisionNumber: number } => {
-    const current = database.prepare(`
+  ): Promise<{ id: string; revisionNumber: number }> => {
+    const current = await database.prepare(`
       SELECT c.current_revision_id AS id, r.revision_number AS revisionNumber, r.snapshot_json AS snapshotJson
       FROM marketing_campaigns c LEFT JOIN campaign_revisions r ON r.id = c.current_revision_id
       WHERE c.id = ? AND c.owner_id = ?
@@ -438,34 +438,34 @@ export function createCreativeRouter({
     if (current.id && current.snapshotJson && current.snapshotJson === snapshotJson) {
       return { id: current.id, revisionNumber: Number(current.revisionNumber) };
     }
-    const revisionNumber = Number((database.prepare(`
+    const revisionNumber = Number((await database.prepare(`
       SELECT COALESCE(MAX(revision_number), 0) + 1 AS nextVersion
       FROM campaign_revisions WHERE campaign_id = ?
     `).get(campaignId) as { nextVersion: number }).nextVersion);
     const id = randomUUID();
     const now = new Date().toISOString();
-    database.transaction(() => {
-      database.prepare(`
+    await database.transaction(async () => {
+      await database.prepare(`
         INSERT INTO campaign_revisions (id, campaign_id, revision_number, snapshot_json, created_by, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
       `).run(id, campaignId, revisionNumber, snapshotJson, ownerId, now);
-      database.prepare(`
+      await database.prepare(`
         UPDATE marketing_campaigns SET current_revision_id = ? WHERE id = ? AND owner_id = ?
       `).run(id, campaignId, ownerId);
     })();
     return { id, revisionNumber };
   };
-  const withRevision = (row: Record<string, unknown>, ownerId: string) => {
-    const revision = ensureCampaignRevision(String(row.id), ownerId, campaignSnapshotFromRow(row));
+  const withRevision =  async(row: Record<string, unknown>, ownerId: string) => {
+    const revision = await ensureCampaignRevision(String(row.id), ownerId, campaignSnapshotFromRow(row));
     return { ...row, currentRevisionId: revision.id, revisionNumber: revision.revisionNumber };
   };
-  const validateCampaign = (
+  const validateCampaign =  async(
     input: z.infer<typeof campaignInputSchema>,
     ownerId: string,
   ) => {
-    validateProject(input.projectId, ownerId);
-    validateImageRefs(input.projectId, ownerId, input.imageRefs);
-    validateTemplate(input.templateId, input.format, ownerId);
+    await validateProject(input.projectId, ownerId);
+    await validateImageRefs(input.projectId, ownerId, input.imageRefs);
+    await validateTemplate(input.templateId, input.format, ownerId);
   };
 
   router.get("/status", (_request, response) => {
@@ -477,18 +477,18 @@ export function createCreativeRouter({
     });
   });
 
-  router.get("/brand", (_request, response) => {
+  router.get("/brand",  async(_request, response) => {
     const user = currentUser(response);
-    response.json(mapBrand(ensureBrand(user.id)));
+    response.json(mapBrand(await ensureBrand(user.id)));
   });
 
-  router.patch("/brand", (request, response) => {
+  router.patch("/brand", async (request, response) => {
     const parsed = brandPatchSchema.safeParse(request.body);
     if (!parsed.success) throw new CreativeApiError(400, "Provide valid brand settings.");
     const user = currentUser(response);
-    const current = ensureBrand(user.id);
+    const current = await ensureBrand(user.id);
     const values = { ...current, ...parsed.data };
-    database.prepare(`
+    await database.prepare(`
       UPDATE brand_settings SET primary_color = ?, secondary_color = ?, accent_color = ?,
         background_color = ?, font_family = ?, phone = ?, email = ?, website = ?,
         location = ?, standard_cta = ?, updated_at = ?
@@ -507,12 +507,12 @@ export function createCreativeRouter({
       new Date().toISOString(),
       user.id,
     );
-    response.json(mapBrand(ensureBrand(user.id)));
+    response.json(mapBrand(await ensureBrand(user.id)));
   });
 
-  router.get("/brand/logo", (_request, response, next) => {
+  router.get("/brand/logo", async (_request, response, next) => {
     const user = currentUser(response);
-    const row = database.prepare(`
+    const row = await database.prepare(`
       SELECT logo_storage_key AS storageKey, logo_mime_type AS mimeType
       FROM brand_settings WHERE owner_id = ?
     `).get(user.id) as { storageKey: string | null; mimeType: string | null } | undefined;
@@ -554,28 +554,28 @@ export function createCreativeRouter({
     await writeFile(tempPath, file.buffer, { flag: "wx" });
     try {
       await storage.putFile(tempPath, key);
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO brand_settings (owner_id, logo_storage_key, logo_mime_type, updated_at)
         VALUES (?, ?, ?, ?)
-        ON CONFLICT(owner_id) DO UPDATE SET
-          logo_storage_key = excluded.logo_storage_key,
-          logo_mime_type = excluded.logo_mime_type,
-          updated_at = excluded.updated_at
+        ON DUPLICATE KEY UPDATE
+          logo_storage_key = VALUES(logo_storage_key),
+          logo_mime_type = VALUES(logo_mime_type),
+          updated_at = VALUES(updated_at)
       `).run(user.id, key, detected.mime, new Date().toISOString());
     } catch (error) {
       await unlink(tempPath).catch(() => undefined);
       await storage.delete(key);
       throw error;
     }
-    response.status(201).json(mapBrand(ensureBrand(user.id)));
+    response.status(201).json(mapBrand(await ensureBrand(user.id)));
   });
 
-  router.get("/images", (request, response) => {
+  router.get("/images", async (request, response) => {
     const user = currentUser(response);
     const projectId = typeof request.query.projectId === "string" ? request.query.projectId : "";
     if (!z.string().uuid().safeParse(projectId).success) throw new CreativeApiError(400, "Choose a valid project.");
-    validateProject(projectId, user.id);
-    const rows = database.prepare(`
+    await validateProject(projectId, user.id);
+    const rows = await database.prepare(`
       SELECT j.id, j.project_id AS projectId, j.media_id AS mediaId,
         m.original_name AS name, m.width, m.height, m.created_at AS createdAt
       FROM processing_jobs j
@@ -600,7 +600,7 @@ export function createCreativeRouter({
       createdAt: String(row.createdAt),
     }));
     if (request.query.includeOriginals === "true") {
-      const originals = database.prepare(`
+      const originals = await database.prepare(`
         SELECT m.id, m.project_id AS projectId, m.original_name AS name, m.width, m.height, m.created_at AS createdAt
         FROM media m JOIN projects p ON p.id = m.project_id
         WHERE m.project_id = ? AND p.owner_id = ? ORDER BY m.created_at DESC
@@ -622,9 +622,9 @@ export function createCreativeRouter({
     response.json(images);
   });
 
-  router.get("/templates", (_request, response) => {
+  router.get("/templates", async (_request, response) => {
     const user = currentUser(response);
-    const rows = database.prepare(`
+    const rows = await database.prepare(`
       SELECT id, name, format, layout_json AS layout, created_at AS createdAt
       FROM creative_templates WHERE owner_id = ? ORDER BY updated_at DESC
     `).all(user.id) as Array<Record<string, unknown>>;
@@ -639,14 +639,14 @@ export function createCreativeRouter({
     response.json([...builtInTemplates, ...custom]);
   });
 
-  router.post("/templates", (request, response) => {
+  router.post("/templates", async (request, response) => {
     const parsed = templateInputSchema.safeParse(request.body);
     if (!parsed.success) throw new CreativeApiError(400, "Provide a template name, format, and valid layout.");
     const user = currentUser(response);
     const id = randomUUID();
     const now = new Date().toISOString();
     try {
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO creative_templates (id, owner_id, name, format, layout_json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(id, user.id, parsed.data.name, parsed.data.format, JSON.stringify(parsed.data.layout), now, now);
@@ -659,37 +659,37 @@ export function createCreativeRouter({
     } satisfies CreativeTemplate);
   });
 
-  router.delete("/templates/:templateId", (request, response) => {
+  router.delete("/templates/:templateId", async (request, response) => {
     const user = currentUser(response);
-    const result = database.prepare("DELETE FROM creative_templates WHERE id = ? AND owner_id = ?")
+    const result = await database.prepare("DELETE FROM creative_templates WHERE id = ? AND owner_id = ?")
       .run(routeParam(request, "templateId"), user.id);
     if (!result.changes) throw new CreativeApiError(404, "Saved template not found.");
     response.json({ ok: true });
   });
 
-  router.get("/campaigns", (_request, response) => {
+  router.get("/campaigns", async (_request, response) => {
     const user = currentUser(response);
-    const rows = database.prepare(`${campaignSelect}
+    const rows = await database.prepare(`${campaignSelect}
       WHERE c.owner_id = ? ORDER BY c.updated_at DESC LIMIT 100`).all(user.id) as Array<Record<string, unknown>>;
     response.json(rows.map(mapCampaign));
   });
 
-  router.get("/campaigns/:campaignId", (request, response) => {
+  router.get("/campaigns/:campaignId", async (request, response) => {
     const user = currentUser(response);
-    const row = database.prepare(`${campaignSelect}
+    const row = await database.prepare(`${campaignSelect}
       WHERE c.id = ? AND c.owner_id = ?`).get(routeParam(request, "campaignId"), user.id) as Record<string, unknown> | undefined;
     if (!row) throw new CreativeApiError(404, "Campaign not found.");
     response.json(mapCampaign(row));
   });
 
-  router.post("/campaigns", (request, response) => {
+  router.post("/campaigns", async (request, response) => {
     const parsed = campaignInputSchema.safeParse(request.body);
     if (!parsed.success) throw new CreativeApiError(400, "Provide a campaign name, project, format, image, and valid creative settings.");
     const user = currentUser(response);
-    validateCampaign(parsed.data, user.id);
+    await validateCampaign(parsed.data, user.id);
     const id = randomUUID();
     const now = new Date().toISOString();
-    database.prepare(`
+    await database.prepare(`
       INSERT INTO marketing_campaigns (
         id, owner_id, project_id, template_id, name, platform, format, headline,
         caption, hashtags, youtube_hashtags, cta, project_description, ad_copy, seo_description,
@@ -705,9 +705,9 @@ export function createCreativeRouter({
       parsed.data.youtubeDescription, parsed.data.status, JSON.stringify(parsed.data.imageRefs),
       JSON.stringify(parsed.data.layout), now, now,
     );
-    ensureCampaignRevision(id, user.id, campaignSnapshot(parsed.data));
-    logActivity(database, user.id, "creative.campaign_created", "campaign", id, { projectId: parsed.data.projectId });
-    const row = database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
+    await ensureCampaignRevision(id, user.id, campaignSnapshot(parsed.data));
+    await logActivity(database, user.id, "creative.campaign_created", "campaign", id, { projectId: parsed.data.projectId });
+    const row = await database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
       .get(id, user.id) as Record<string, unknown>;
     response.status(201).json(mapCampaign(row));
   });
@@ -715,11 +715,11 @@ export function createCreativeRouter({
   router.post("/campaigns/:campaignId/export", uploadCreative.single("file"), async (request, response) => {
     const user = currentUser(response);
     const campaignId = routeParam(request, "campaignId");
-    const row = database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
+    const row = await database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
       .get(campaignId, user.id) as Record<string, unknown> | undefined;
     if (!row) throw new CreativeApiError(404, "Campaign not found.");
-    validateProject(String(row.projectId), user.id);
-    const revision = ensureCampaignRevision(campaignId, user.id, campaignSnapshotFromRow(row));
+    await validateProject(String(row.projectId), user.id);
+    const revision = await ensureCampaignRevision(campaignId, user.id, campaignSnapshotFromRow(row));
     const file = request.file;
     if (!file) throw new CreativeApiError(400, "Choose a PNG creative to save for review.");
     const parsedSlot = z.string().regex(/^(main|slide-[1-9][0-9]?)$/).safeParse(request.body.slot ?? "main");
@@ -748,8 +748,8 @@ export function createCreativeRouter({
     try {
       await writeFile(temporaryPath, file.buffer, { flag: "wx" });
       await storage.putFile(temporaryPath, storageKey);
-      database.transaction(() => {
-        database.prepare(`
+      await database.transaction(async () => {
+        await database.prepare(`
           INSERT INTO creative_exports (
             id, campaign_id, revision_id, project_id, storage_key, filename,
             mime_type, size_bytes, sha256, width, height, created_at
@@ -758,7 +758,7 @@ export function createCreativeRouter({
           id, campaignId, revision.id, String(row.projectId), storageKey, filename,
           file.size, sha256, width, height, now,
         );
-        createAssetReview(database, {
+        await createAssetReview(database, {
           projectId: String(row.projectId),
           ownerId: user.id,
           assetType: "creative",
@@ -781,10 +781,10 @@ export function createCreativeRouter({
           },
           createdAt: now,
         });
-        database.prepare("UPDATE marketing_campaigns SET status = 'exported', updated_at = ? WHERE id = ? AND owner_id = ?")
+        await database.prepare("UPDATE marketing_campaigns SET status = 'exported', updated_at = ? WHERE id = ? AND owner_id = ?")
           .run(now, campaignId, user.id);
-        setProjectWorkflowStatus(database, String(row.projectId), "ready-for-review");
-        logActivity(database, user.id, "creative.export_saved_for_review", "campaign", campaignId, {
+        await setProjectWorkflowStatus(database, String(row.projectId), "ready-for-review");
+        await logActivity(database, user.id, "creative.export_saved_for_review", "campaign", campaignId, {
           projectId: String(row.projectId),
           exportId: id,
           revisionId: revision.id,
@@ -796,7 +796,7 @@ export function createCreativeRouter({
     } finally {
       await unlink(temporaryPath).catch(() => undefined);
     }
-    const review = database.prepare(`
+    const review = await database.prepare(`
       SELECT id, version_number AS versionNumber FROM asset_reviews WHERE version_id = ?
     `).get(id) as { id: string; versionNumber: number };
     const result: CreativeExportResult = {
@@ -810,17 +810,17 @@ export function createCreativeRouter({
     response.status(201).json(result);
   });
 
-  router.patch("/campaigns/:campaignId", (request, response) => {
+  router.patch("/campaigns/:campaignId", async (request, response) => {
     const parsed = campaignInputSchema.safeParse(request.body);
     if (!parsed.success) throw new CreativeApiError(400, "Provide valid campaign details and creative settings.");
     const user = currentUser(response);
     const campaignId = routeParam(request, "campaignId");
-    const existing = database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
+    const existing = await database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
       .get(campaignId, user.id) as Record<string, unknown> | undefined;
     if (!existing) throw new CreativeApiError(404, "Campaign not found.");
-    validateCampaign(parsed.data, user.id);
+    await validateCampaign(parsed.data, user.id);
     const now = new Date().toISOString();
-    database.prepare(`
+    await database.prepare(`
       UPDATE marketing_campaigns SET project_id = ?, template_id = ?, name = ?, platform = ?, format = ?,
         headline = ?, caption = ?, hashtags = ?, youtube_hashtags = ?, cta = ?, project_description = ?, ad_copy = ?,
         seo_description = ?, youtube_title = ?, youtube_description = ?,
@@ -835,11 +835,11 @@ export function createCreativeRouter({
       parsed.data.status, JSON.stringify(parsed.data.imageRefs), JSON.stringify(parsed.data.layout),
       now, campaignId, user.id,
     );
-    ensureCampaignRevision(campaignId, user.id, campaignSnapshot(parsed.data));
-    logActivity(database, user.id, "creative.campaign_updated", "campaign", campaignId, { projectId: parsed.data.projectId });
-    const row = database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
+    await ensureCampaignRevision(campaignId, user.id, campaignSnapshot(parsed.data));
+    await logActivity(database, user.id, "creative.campaign_updated", "campaign", campaignId, { projectId: parsed.data.projectId });
+    const row = await database.prepare(`${campaignSelect} WHERE c.id = ? AND c.owner_id = ?`)
       .get(campaignId, user.id) as Record<string, unknown>;
-    response.json(mapCampaign(withRevision(row, user.id)));
+    response.json(mapCampaign(await withRevision(row, user.id)));
   });
 
   router.post("/generate", generationLimiter, async (request, response) => {
@@ -849,8 +849,8 @@ export function createCreativeRouter({
     const parsed = generateInputSchema.safeParse(request.body);
     if (!parsed.success) throw new CreativeApiError(400, "Provide a valid project, content type, and brief.");
     const user = currentUser(response);
-    const project = validateProject(parsed.data.projectId, user.id);
-    const brand = mapBrand(ensureBrand(user.id));
+    const project = await validateProject(parsed.data.projectId, user.id);
+    const brand = mapBrand(await ensureBrand(user.id));
     try {
       const content = await textProvider.generate({
         kind: parsed.data.kind,
@@ -900,7 +900,8 @@ function routeParam(request: Request, name: string): string {
 }
 
 function isUniqueConstraint(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "SQLITE_CONSTRAINT_UNIQUE";
+  return error instanceof Error && "code" in error
+    && (error.code === "ER_DUP_ENTRY" || error.code === "SQLITE_CONSTRAINT_UNIQUE");
 }
 
 function slugify(value: string): string {

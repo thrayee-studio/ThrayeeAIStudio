@@ -16,10 +16,12 @@ import type {
   VideoWorkerSubmission,
 } from "../server/video-processing";
 import type { VideoStudioCapabilities } from "../server/types";
+import { adaptSqliteDatabase } from "./sqlite-database-adapter";
 
 const root = mkdtempSync(path.join(tmpdir(), "thrayee-workflow-test-"));
 const storagePath = path.join(root, "storage");
 const database = createDatabase(path.join(root, "studio.sqlite"));
+const appDatabase = adaptSqliteDatabase(database);
 const setupToken = "workflow-test-setup-secret-at-least-32-characters";
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=",
@@ -61,7 +63,7 @@ class WorkflowVideoProvider implements VideoProcessingProvider {
 
 const videoProvider = new WorkflowVideoProvider();
 const app = createApp({
-  database,
+  database: appDatabase,
   storagePath,
   maxUploadBytes: 1024 * 1024,
   setupToken,
@@ -144,6 +146,13 @@ test("binds reviews to exact creative versions and exports only current approved
     saturation: 1,
     musicAssetId: null,
     musicVolume: 0.6,
+    voiceoverAssetId: null,
+    voiceoverVolume: 1,
+    includeSourceAudio: true,
+    sourceAudioVolume: 1,
+    cleanAudio: false,
+    normalizeAudio: false,
+    subtitleSrt: "",
     textOverlay: "",
     textPosition: "bottom",
     includeBrandLogo: false,
@@ -263,7 +272,7 @@ test("binds reviews to exact creative versions and exports only current approved
     const versionId = randomUUID();
     const storageKey = `${versionId}.png`;
     writeFileSync(path.join(storagePath, storageKey), png);
-    createAssetReview(database, {
+    await createAssetReview(appDatabase, {
       projectId,
       ownerId: projectOwnerId,
       assetType: "photo-processed",

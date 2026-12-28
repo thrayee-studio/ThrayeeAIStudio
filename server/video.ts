@@ -1,12 +1,12 @@
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from "express";
-import Database from "better-sqlite3";
 import { rateLimit } from "express-rate-limit";
 import multer from "multer";
-import { fileTypeFromFile } from "file-type";
+import { fileTypeFromBuffer, fileTypeFromFile } from "file-type";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { unlink } from "node:fs/promises";
+import { unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { z } from "zod";
 import type {
   AuthUser,
@@ -18,6 +18,7 @@ import type {
   VideoRenderSettings,
 } from "./types.js";
 import type { StorageAdapter } from "./storage.js";
+import type { DatabaseClient } from "./database-client.js";
 import type {
   VideoProcessingProvider,
   VideoWorkerSubmission,
@@ -29,6 +30,9 @@ import {
   setProjectWorkflowStatus,
 } from "./review-store.js";
 import { logActivity } from "./activity.js";
+import type { AudioAiProvider } from "./audio-ai.js";
+import { ttsVoiceIds } from "./audio-ai.js";
+import { parseSubRip, subtitlesFromSegments } from "./subtitles.js";
 
 const maxClipsPerProject = 30;
 const maxClipsPerRender = 8;
@@ -46,6 +50,9 @@ const allowedAudioTypes = new Map([
   ["audio/ogg", "ogg"],
   ["audio/flac", "flac"],
   ["audio/webm", "webm"],
+]);
+const transcribableAudioTypes = new Set([
+  "audio/mpeg", "audio/mp4", "audio/wav", "audio/webm",
 ]);
 const presets: VideoPreset[] = ["instagram-reels", "youtube-shorts", "youtube-video", "square"];
 const videoAssetSelect = `
@@ -77,6 +84,13 @@ const renderInputSchema = z.object({
   saturation: z.number().min(0.5).max(1.5),
   musicAssetId: z.string().uuid().nullable(),
   musicVolume: z.number().min(0).max(1),
+  voiceoverAssetId: z.string().uuid().nullable(),
+  voiceoverVolume: z.number().min(0).max(1),
+  includeSourceAudio: z.boolean(),
+  sourceAudioVolume: z.number().min(0).max(1),
+  cleanAudio: z.boolean(),
+  normalizeAudio: z.boolean(),
+  subtitleSrt: z.string().max(24_000),
   textOverlay: z.string().trim().max(180),
   textPosition: z.enum(["top", "center", "bottom"]),
   includeBrandLogo: z.boolean(),
@@ -116,13 +130,14 @@ const generationInputSchema = z.object({
 }).strict();
 
 interface VideoRouteOptions {
-  database: Database.Database;
+  database: DatabaseClient;
   storage: StorageAdapter;
   stagingDirectory: string;
   maxUploadBytes: number;
   requireAuth: RequestHandler;
   currentUser: (response: Response) => AuthUser;
   provider?: VideoProcessingProvider;
+  audioProvider?: AudioAiProvider;
 }
 
 interface VideoPhotoSourceRef {
@@ -146,6 +161,7 @@ export function createVideoRouter({
   requireAuth,
   currentUser,
   provider,
+  audioProvider,
 }: VideoRouteOptions) {
   const router = express.Router();
   const upload = multer({
@@ -161,10 +177,16 @@ export function createVideoRouter({
     standardHeaders: true,
     legacyHeaders: false,
   });
+  const audioLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
   router.use(requireAuth);
 
-  const ownerProject = (projectId: string, ownerId: string, requireActive = false) => {
-    const project = database.prepare(`
+  const ownerProject = async (projectId: string, ownerId: string, requireActive = false) => {
+    const project = await database.prepare(`
       SELECT id, archived_at AS archivedAt FROM projects WHERE id = ? AND owner_id = ?
     `).get(projectId, ownerId) as { id: string; archivedAt: string | null } | undefined;
     if (!project || (requireActive && project.archivedAt)) {
@@ -172,8 +194,8 @@ export function createVideoRouter({
     }
     return project;
   };
-  const ownerAsset = (assetId: string, ownerId: string, projectId?: string) => {
-    const row = database.prepare(`
+  const ownerAsset = async (assetId: string, ownerId: string, projectId?: string) => {
+    const row = await database.prepare(`
       ${videoAssetSelect}
       JOIN projects p ON p.id = a.project_id
       WHERE a.id = ? AND p.owner_id = ? ${projectId ? "AND a.project_id = ?" : ""}
@@ -209,19 +231,19 @@ export function createVideoRouter({
     updatedAt: String(row.updatedAt),
     completedAt: row.completedAt ? String(row.completedAt) : null,
   });
-  const appendLog = (jobId: string, level: VideoJobLog["level"], message: string) => {
-    database.prepare(`
+  const appendLog = async (jobId: string, level: VideoJobLog["level"], message: string) => {
+    await database.prepare(`
       INSERT INTO video_job_logs (id, job_id, level, message, created_at) VALUES (?, ?, ?, ?, ?)
     `).run(randomUUID(), jobId, level, message.slice(0, 1000), new Date().toISOString());
   };
-  const getJobForOwner = (jobId: string, ownerId: string) => {
-    const row = database.prepare(`${videoJobSelect}
+  const getJobForOwner = async (jobId: string, ownerId: string) => {
+    const row = await database.prepare(`${videoJobSelect}
       WHERE j.id = ? AND j.owner_id = ?`).get(jobId, ownerId) as Record<string, unknown> | undefined;
     if (!row) throw new VideoApiError(404, "Video job not found.");
     return row;
   };
   const refreshJob = async (jobId: string, ownerId: string) => {
-    const row = getJobForOwner(jobId, ownerId);
+    const row = await getJobForOwner(jobId, ownerId);
     if (!provider || !["queued", "running"].includes(String(row.status))) return mapJob(row);
     let remote: VideoWorkerStatus;
     try {
@@ -235,7 +257,7 @@ export function createVideoRouter({
       throw new VideoApiError(502, "Video worker completed without the expected immutable result.");
     }
     const now = new Date().toISOString();
-    database.prepare(`
+    await database.prepare(`
       UPDATE video_jobs SET status = ?, progress = ?, attempt_count = ?,
         error_message = ?, result_storage_key = ?, result_mime_type = ?,
         model_name = ?, model_version = ?, completed_at = ?, updated_at = ?
@@ -256,19 +278,19 @@ export function createVideoRouter({
     );
     if (remote.status === "failed") {
       const message = remote.error ?? "The video worker failed this job.";
-      appendLog(jobId, "error", message);
-      logActivity(database, ownerId, "video.processing.failed", "video-job", jobId, {
+      await appendLog(jobId, "error", message);
+      await logActivity(database, ownerId, "video.processing.failed", "video-job", jobId, {
         projectId: String(row.projectId),
         jobType: String(row.type),
       });
     }
     if (remote.status === "completed") {
-      appendLog(jobId, "info", "Video output is ready for human review.");
-      const current = getJobForOwner(jobId, ownerId);
-      if (current.resultStorageKey && !database.prepare("SELECT 1 FROM asset_reviews WHERE version_id = ?")
+      await appendLog(jobId, "info", "Video output is ready for human review.");
+      const current = await getJobForOwner(jobId, ownerId);
+      if (current.resultStorageKey && !await database.prepare("SELECT 1 FROM asset_reviews WHERE version_id = ?")
         .get(jobId)) {
         const type = String(current.type);
-        createAssetReview(database, {
+        await createAssetReview(database, {
           projectId: String(current.projectId),
           ownerId,
           assetType: "video",
@@ -285,14 +307,14 @@ export function createVideoRouter({
           },
           createdAt: String(current.completedAt ?? current.createdAt),
         });
-        setProjectWorkflowStatus(database, String(current.projectId), "ready-for-review");
-        logActivity(database, ownerId, "video.processing.completed", "video-job", jobId, {
+        await setProjectWorkflowStatus(database, String(current.projectId), "ready-for-review");
+        await logActivity(database, ownerId, "video.processing.completed", "video-job", jobId, {
           projectId: String(current.projectId),
           jobType: type,
         });
       }
     }
-    return mapJob(getJobForOwner(jobId, ownerId));
+    return mapJob(await getJobForOwner(jobId, ownerId));
   };
   const createJob = async (
     user: AuthUser,
@@ -309,50 +331,50 @@ export function createVideoRouter({
       type,
       input: submission.input,
     })).digest("hex")}`;
-    database.transaction(() => {
-      database.prepare(`
+    await database.transaction(async () => {
+      await database.prepare(`
         INSERT INTO video_jobs (
           id, owner_id, project_id, job_type, status, progress, attempt_count,
           request_json, workflow_key, created_at, updated_at
         ) VALUES (?, ?, ?, ?, 'queued', 0, 0, ?, ?, ?, ?)
       `).run(jobId, user.id, projectId, type, requestJson, workflowKey, now, now);
       for (const assetId of assetIds) {
-        database.prepare("INSERT INTO video_job_assets (job_id, asset_id) VALUES (?, ?)")
+        await database.prepare("INSERT INTO video_job_assets (job_id, asset_id) VALUES (?, ?)")
           .run(jobId, assetId);
       }
       for (const source of photoSourceRefs) {
-        database.prepare(`
+        await database.prepare(`
           INSERT INTO video_job_photo_sources (job_id, source_type, media_id, processing_job_id)
           VALUES (?, ?, ?, ?)
         `).run(jobId, source.sourceType, source.mediaId, source.processingJobId);
       }
-      setProjectWorkflowStatus(database, projectId, "processing");
-      logActivity(database, user.id, "video.processing.requested", "video-job", jobId, {
+      await setProjectWorkflowStatus(database, projectId, "processing");
+      await logActivity(database, user.id, "video.processing.requested", "video-job", jobId, {
         projectId,
         jobType: type,
       });
     })();
-    appendLog(jobId, "info", type === "render" ? "Render submitted by the user." : "Image-to-video generation submitted by the user.");
+    await appendLog(jobId, "info", type === "render" ? "Render submitted by the user." : "Image-to-video generation submitted by the user.");
     if (!provider) {
       const message = "Video worker is not configured. Set VIDEO_SERVICE_URL and VIDEO_SERVICE_TOKEN; no render or generation was started.";
-      database.prepare(`
+      await database.prepare(`
         UPDATE video_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
       `).run(message, new Date().toISOString(), jobId);
-      appendLog(jobId, "error", message);
-      logActivity(database, user.id, "video.processing.failed", "video-job", jobId, { projectId, jobType: type });
+      await appendLog(jobId, "error", message);
+      await logActivity(database, user.id, "video.processing.failed", "video-job", jobId, { projectId, jobType: type });
     } else {
       try {
         await provider.submit(submission);
       } catch (error) {
         const message = error instanceof Error ? error.message : "The video worker could not accept this job.";
-        database.prepare(`
+        await database.prepare(`
           UPDATE video_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
         `).run(message, new Date().toISOString(), jobId);
-        appendLog(jobId, "error", message);
-        logActivity(database, user.id, "video.processing.failed", "video-job", jobId, { projectId, jobType: type });
+        await appendLog(jobId, "error", message);
+        await logActivity(database, user.id, "video.processing.failed", "video-job", jobId, { projectId, jobType: type });
       }
     }
-    return mapJob(getJobForOwner(jobId, user.id));
+    return mapJob(await getJobForOwner(jobId, user.id));
   };
 
   router.get("/status", async (_request, response) => {
@@ -377,7 +399,7 @@ export function createVideoRouter({
     }
   });
 
-  const handleUpload = (kind: VideoAssetKind, endpoint: "clips" | "music") => (
+  const handleUpload = (kind: VideoAssetKind, endpoint: "clips" | "music" | "voiceovers") => async(
     request: express.Request,
     response: express.Response,
     next: express.NextFunction,
@@ -385,16 +407,16 @@ export function createVideoRouter({
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
     try {
-      ownerProject(projectId, user.id, true);
+      await ownerProject(projectId, user.id, true);
     } catch (error) {
       next(error);
       return;
     }
-    const singleUpload = endpoint === "music" ? upload.single("file") : upload.array("files", 10);
+    const singleUpload = endpoint === "clips" ? upload.array("files", 10) : upload.single("file");
     singleUpload(request, response, async (uploadError) => {
-      const files = endpoint === "music"
-        ? request.file ? [request.file] : []
-        : Array.isArray(request.files) ? request.files as Express.Multer.File[] : [];
+      const files = endpoint === "clips"
+        ? Array.isArray(request.files) ? request.files as Express.Multer.File[] : []
+        : request.file ? [request.file] : [];
       if (uploadError) {
         await Promise.all(files.map((file) => unlink(file.path).catch(() => undefined)));
         const status = uploadError instanceof multer.MulterError
@@ -402,20 +424,20 @@ export function createVideoRouter({
           : 500;
         next(status === 500 ? uploadError : new VideoApiError(status, status === 413
           ? `Each video/audio file must be at most ${Math.floor(maxUploadBytes / 1024 / 1024)} MB.`
-          : endpoint === "music" ? "Choose one supported audio file." : "Choose between 1 and 10 video clips."));
+          : endpoint === "clips" ? "Choose between 1 and 10 video clips." : "Choose one supported audio file."));
         return;
       }
       if (!files.length) {
-        next(new VideoApiError(400, endpoint === "music" ? "Choose one background music file." : "Choose at least one video clip."));
+        next(new VideoApiError(400, endpoint === "clips" ? "Choose at least one video clip." : "Choose one audio file."));
         return;
       }
       try {
-        const existing = database.prepare("SELECT COUNT(*) AS count FROM video_assets WHERE project_id = ? AND kind = ?")
+        const existing = await database.prepare("SELECT COUNT(*) AS count FROM video_assets WHERE project_id = ? AND kind = ?")
           .get(projectId, kind) as { count: number };
         if (existing.count + files.length > (kind === "clip" ? maxClipsPerProject : 10)) {
           throw new VideoApiError(413, kind === "clip"
             ? `A project can contain at most ${maxClipsPerProject} video clips.`
-            : "A project can contain at most 10 background music files.");
+            : `A project can contain at most 10 ${kind === "music" ? "background music" : "voiceover"} files.`);
         }
         const seenHashes = new Set<string>();
         const staged: Array<{ id: string; key: string; file: Express.Multer.File; mimeType: string; sha256: string }> = [];
@@ -428,7 +450,7 @@ export function createVideoRouter({
               : "Only verified MP3, M4A, AAC, WAV, OGG, FLAC, and WebM audio files are supported.");
           }
           const sha256 = await hashFile(file.path);
-          const duplicate = database.prepare("SELECT 1 FROM video_assets WHERE project_id = ? AND sha256 = ?")
+          const duplicate = await database.prepare("SELECT 1 FROM video_assets WHERE project_id = ? AND sha256 = ?")
             .get(projectId, sha256);
           if (duplicate || seenHashes.has(sha256)) {
             throw new VideoApiError(409, `${safeOriginalName(file.originalname)} is already in this project.`);
@@ -449,15 +471,15 @@ export function createVideoRouter({
             storedKeys.push(item.key);
           }
           const now = new Date().toISOString();
-          database.transaction(() => {
+          await database.transaction(async () => {
             for (const item of staged) {
-              database.prepare(`
+              await database.prepare(`
                 INSERT INTO video_assets (id, project_id, kind, original_name, storage_key, mime_type, size_bytes, sha256, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
               `).run(item.id, projectId, kind, safeOriginalName(item.file.originalname), item.key, item.mimeType, item.file.size, item.sha256, now);
             }
-            setProjectWorkflowStatus(database, projectId, "uploaded");
-            logActivity(database, user.id, kind === "clip" ? "video.clips_uploaded" : "video.music_uploaded", "project", projectId, {
+            await setProjectWorkflowStatus(database, projectId, "uploaded");
+            await logActivity(database, user.id, kind === "clip" ? "video.clips_uploaded" : kind === "music" ? "video.music_uploaded" : "video.voiceovers_uploaded", "project", projectId, {
               count: staged.length,
               projectId,
             });
@@ -466,7 +488,10 @@ export function createVideoRouter({
           await Promise.all(storedKeys.map((key) => storage.delete(key)));
           throw error;
         }
-        response.status(201).json(staged.map((item) => mapAsset(database.prepare(`${videoAssetSelect} WHERE a.id = ?`).get(item.id) as Record<string, unknown>)));
+        const assets = await Promise.all(staged.map(async (item) => mapAsset(
+          await database.prepare(`${videoAssetSelect} WHERE a.id = ?`).get(item.id) as Record<string, unknown>,
+        )));
+        response.status(201).json(assets);
       } catch (error) {
         await Promise.all(files.map((file) => unlink(file.path).catch(() => undefined)));
         if (error instanceof VideoApiError) {
@@ -478,20 +503,157 @@ export function createVideoRouter({
     });
   };
 
-  router.get("/projects/:projectId/assets", (request, response) => {
+  router.get("/projects/:projectId/assets", async (request, response) => {
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    ownerProject(projectId, user.id);
-    const rows = database.prepare(`${videoAssetSelect}
+    await ownerProject(projectId, user.id);
+    const rows = await database.prepare(`${videoAssetSelect}
       WHERE a.project_id = ? ORDER BY a.created_at DESC`).all(projectId) as Array<Record<string, unknown>>;
     response.json(rows.map(mapAsset));
   });
   router.post("/projects/:projectId/clips", handleUpload("clip", "clips"));
   router.post("/projects/:projectId/music", handleUpload("music", "music"));
+  router.post("/projects/:projectId/voiceovers/upload", handleUpload("voiceover", "voiceovers"));
 
-  router.get("/assets/:assetId/file", (request, response, next) => {
+  router.get("/audio/status", (_request, response) => {
+    response.json({
+      transcriptionConfigured: Boolean(audioProvider),
+      speechConfigured: Boolean(audioProvider),
+      message: audioProvider
+        ? "OpenAI audio transcription and speech generation are configured."
+        : "Audio AI is unavailable. Configure OPENAI_API_KEY on the server to enable transcription and generated voice-over.",
+    });
+  });
+
+  router.post("/projects/:projectId/voiceovers/generate", audioLimiter, async (request, response) => {
+    if (!audioProvider) throw new VideoApiError(503, "Voice-over generation is not configured. Set OPENAI_API_KEY on the server.");
+    const parsed = z.object({
+      text: z.string().trim().min(1).max(4000),
+      voice: z.enum(ttsVoiceIds),
+      speed: z.number().min(0.25).max(4),
+      style: z.string().trim().max(500).default(""),
+    }).strict().safeParse(request.body);
+    if (!parsed.success) throw new VideoApiError(400, "Provide valid voice-over text, voice, speed, and style.");
     const user = currentUser(response);
-    const row = ownerAsset(routeParam(request, "assetId"), user.id) as Record<string, unknown> & { storageKey: string };
+    const projectId = routeParam(request, "projectId");
+    await ownerProject(projectId, user.id, true);
+    let bytes: Buffer;
+    try {
+      bytes = await audioProvider.generateSpeech(parsed.data);
+    } catch (error) {
+      throw new VideoApiError(502, error instanceof Error ? error.message : "The speech provider failed.");
+    }
+    const detected = await fileTypeFromBuffer(bytes);
+    if (detected?.mime !== "audio/mpeg") {
+      throw new VideoApiError(502, "The speech provider did not return a verified MP3 file.");
+    }
+    const id = randomUUID();
+    const key = `${id}.mp3`;
+    const temporaryPath = path.join(stagingDirectory, `${id}.mp3`);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const duplicate = await database.prepare("SELECT 1 FROM video_assets WHERE project_id = ? AND sha256 = ?")
+      .get(projectId, sha256);
+    if (duplicate) throw new VideoApiError(409, "This voice-over already exists in the project.");
+    await writeFile(temporaryPath, bytes, { flag: "wx" });
+    let stagingFilePresent = true;
+    try {
+      await storage.putFile(temporaryPath, key);
+      stagingFilePresent = false;
+      await database.prepare(`
+        INSERT INTO video_assets (id, project_id, kind, original_name, storage_key, mime_type, size_bytes, sha256, created_at)
+        VALUES (?, ?, 'voiceover', ?, ?, 'audio/mpeg', ?, ?, ?)
+      `).run(id, projectId, `voiceover-${id}.mp3`, key, bytes.length, sha256, new Date().toISOString());
+      await logActivity(database, user.id, "video.voiceover_generated", "video-asset", id, { projectId });
+    } catch (error) {
+      await storage.delete(key);
+      throw error;
+    } finally {
+      if (stagingFilePresent) await unlink(temporaryPath);
+    }
+    response.status(201).json(mapAsset(await database.prepare(`${videoAssetSelect} WHERE a.id = ?`).get(id) as Record<string, unknown>));
+  });
+
+  router.post("/projects/:projectId/transcriptions", audioLimiter, async (request, response) => {
+    if (!audioProvider) throw new VideoApiError(503, "Transcription is not configured. Set OPENAI_API_KEY on the server.");
+    const parsed = z.object({
+      assetId: z.string().uuid(),
+      language: z.string().regex(/^[a-z]{2,3}$/).optional(),
+    }).strict().safeParse(request.body);
+    if (!parsed.success) throw new VideoApiError(400, "Choose a supported project audio asset.");
+    const user = currentUser(response);
+    const projectId = routeParam(request, "projectId");
+    await ownerProject(projectId, user.id);
+    const asset = await ownerAsset(parsed.data.assetId, user.id, projectId) as Record<string, unknown> & {
+      kind: VideoAssetKind;
+      mimeType: string;
+      originalName: string;
+      sizeBytes: number;
+      id: string;
+      storageKey: string;
+    };
+    if (asset.kind === "clip" || !transcribableAudioTypes.has(asset.mimeType)) {
+      throw new VideoApiError(415, "Transcription supports MP3, M4A, WAV, or WebM audio files.");
+    }
+    if (asset.sizeBytes > 25 * 1024 * 1024) {
+      throw new VideoApiError(413, "Transcription uploads must be at most 25 MB.");
+    }
+    const bytes = await readStreamWithLimit(storage.openReadStream(asset.storageKey), 25 * 1024 * 1024);
+    let transcription;
+    try {
+      transcription = await audioProvider.transcribe({
+        bytes,
+        filename: asset.originalName,
+        mimeType: asset.mimeType,
+        language: parsed.data.language,
+      });
+    } catch (error) {
+      throw new VideoApiError(502, error instanceof Error ? error.message : "The transcription provider failed.");
+    }
+    if (!transcription.text) throw new VideoApiError(502, "The transcription provider returned no transcript.");
+    let subtitlesSrt: string;
+    try {
+      subtitlesSrt = subtitlesFromSegments(transcription.segments);
+    } catch (error) {
+      throw new VideoApiError(502, error instanceof Error ? error.message : "The transcription provider returned invalid subtitle timings.");
+    }
+    const id = randomUUID();
+    const createdAt = new Date().toISOString();
+    await database.prepare(`
+      INSERT INTO audio_transcriptions (
+        id, owner_id, project_id, source_asset_id, transcript_text, subtitles_srt, language, model_name, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, user.id, projectId, asset.id, transcription.text, subtitlesSrt, transcription.language, audioProvider.transcriptionModel, createdAt);
+    await logActivity(database, user.id, "video.audio_transcribed", "audio-transcription", id, { projectId, assetId: asset.id });
+    response.status(201).json({
+      id,
+      projectId,
+      sourceAssetId: asset.id,
+      text: transcription.text,
+      subtitlesSrt,
+      language: transcription.language,
+      model: audioProvider.transcriptionModel,
+      createdAt,
+    });
+  });
+
+  router.get("/projects/:projectId/transcriptions", async (request, response) => {
+    const user = currentUser(response);
+    const projectId = routeParam(request, "projectId");
+    await ownerProject(projectId, user.id);
+    const rows = await database.prepare(`
+      SELECT id, project_id AS projectId, source_asset_id AS sourceAssetId,
+        transcript_text AS text, subtitles_srt AS subtitlesSrt, language,
+        model_name AS model, created_at AS createdAt
+      FROM audio_transcriptions
+      WHERE project_id = ? AND owner_id = ?
+      ORDER BY created_at DESC LIMIT 50
+    `).all(projectId, user.id);
+    response.json(rows);
+  });
+
+  router.get("/assets/:assetId/file",  async(request, response, next) => {
+    const user = currentUser(response);
+    const row = await ownerAsset(routeParam(request, "assetId"), user.id) as Record<string, unknown> & { storageKey: string };
     response.set({
       "Content-Type": String(row.mimeType),
       "Content-Disposition": "inline",
@@ -506,16 +668,34 @@ export function createVideoRouter({
   router.post("/projects/:projectId/jobs/render", async (request, response) => {
     const parsed = renderInputSchema.safeParse(request.body);
     if (!parsed.success) throw new VideoApiError(400, "Provide valid clips, trim points, and render settings.");
+    let subtitleTrack: ReturnType<typeof parseSubRip>;
+    try {
+      subtitleTrack = parseSubRip(parsed.data.subtitleSrt);
+    } catch (error) {
+      throw new VideoApiError(400, error instanceof Error ? error.message : "Provide valid SubRip subtitles.");
+    }
+    const outputDuration = parsed.data.clips.reduce(
+      (total, clip) => total + clip.endSeconds - clip.startSeconds,
+      0,
+    ) - (parsed.data.transition === "fade" ? parsed.data.clips.length - 1 : 0);
+    if (subtitleTrack.cues.some((cue) => cue.end > outputDuration * 1000 + 50)) {
+      throw new VideoApiError(400, "Subtitle cues must finish within the rendered video duration.");
+    }
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    ownerProject(projectId, user.id, true);
+    await ownerProject(projectId, user.id, true);
     const videoClipIds = parsed.data.clips.filter((clip) => clip.sourceType === "video").map((clip) => clip.assetId);
-    const assetIds = [...videoClipIds, ...(parsed.data.musicAssetId ? [parsed.data.musicAssetId] : [])];
-    const assetRows = assetIds.length ? database.prepare(`
+    if (parsed.data.musicAssetId && parsed.data.musicAssetId === parsed.data.voiceoverAssetId) {
+      throw new VideoApiError(400, "Choose different audio assets for background music and voice-over.");
+    }
+    const audioAssetIds = [parsed.data.musicAssetId, parsed.data.voiceoverAssetId]
+      .filter((id): id is string => Boolean(id));
+    const assetIds = [...videoClipIds, ...audioAssetIds];
+    const assetRows = assetIds.length ? await database.prepare(`
       SELECT id, kind, storage_key AS storageKey FROM video_assets
       WHERE project_id = ? AND id IN (${assetIds.map(() => "?").join(",")})
     `).all(projectId, ...assetIds) as Array<{ id: string; kind: VideoAssetKind; storageKey: string }> : [];
-    if (assetRows.length !== new Set(assetIds).size) throw new VideoApiError(400, "Each selected clip and music track must belong to this project.");
+    if (assetRows.length !== new Set(assetIds).size) throw new VideoApiError(400, "Each selected clip and audio track must belong to this project.");
     const assetById = new Map(assetRows.map((asset) => [asset.id, asset]));
     const imageStorageKeys = new Map<string, string>();
     const photoSourceRefs: VideoPhotoSourceRef[] = [];
@@ -524,13 +704,13 @@ export function createVideoRouter({
         if (assetById.get(clip.assetId)?.kind !== "clip") throw new VideoApiError(400, "Choose an uploaded video clip for the timeline.");
       } else {
         const image = clip.sourceType === "approved"
-          ? database.prepare(`
+          ? await database.prepare(`
               SELECT result_storage_key AS storageKey FROM processing_jobs j
               JOIN projects p ON p.id = j.project_id
               WHERE j.id = ? AND j.project_id = ? AND p.owner_id = ? AND j.stage = 'cleaning'
                 AND j.status = 'completed' AND j.approval_status = 'approved'
             `).get(clip.assetId, projectId, user.id) as { storageKey: string | null } | undefined
-          : database.prepare(`
+          : await database.prepare(`
               SELECT m.storage_key AS storageKey FROM media m JOIN projects p ON p.id = m.project_id
               WHERE m.id = ? AND m.project_id = ? AND p.owner_id = ?
             `).get(clip.assetId, projectId, user.id) as { storageKey: string } | undefined;
@@ -544,9 +724,12 @@ export function createVideoRouter({
     if (parsed.data.musicAssetId && assetById.get(parsed.data.musicAssetId)?.kind !== "music") {
       throw new VideoApiError(400, "Select a background music asset.");
     }
+    if (parsed.data.voiceoverAssetId && assetById.get(parsed.data.voiceoverAssetId)?.kind !== "voiceover") {
+      throw new VideoApiError(400, "Select a voice-over asset.");
+    }
     let logoStorageKey: string | null = null;
     if (parsed.data.includeBrandLogo) {
-      const brand = database.prepare("SELECT logo_storage_key AS logoStorageKey FROM brand_settings WHERE owner_id = ?")
+      const brand = await database.prepare("SELECT logo_storage_key AS logoStorageKey FROM brand_settings WHERE owner_id = ?")
         .get(user.id) as { logoStorageKey: string | null } | undefined;
       if (!brand?.logoStorageKey) throw new VideoApiError(400, "Upload an official brand logo before enabling the logo overlay.");
       logoStorageKey = brand.logoStorageKey;
@@ -554,7 +737,7 @@ export function createVideoRouter({
     const byId = new Map(assetRows.map((asset) => [asset.id, asset.storageKey]));
     const jobId = randomUUID();
     const outputKey = `${jobId}_render.mp4`;
-    const settings: Omit<VideoRenderSettings, "clips" | "musicAssetId"> = {
+    const settings: Omit<VideoRenderSettings, "clips" | "musicAssetId" | "voiceoverAssetId"> = {
       preset: parsed.data.preset,
       transition: parsed.data.transition,
       stabilize: parsed.data.stabilize,
@@ -562,6 +745,12 @@ export function createVideoRouter({
       contrast: parsed.data.contrast,
       saturation: parsed.data.saturation,
       musicVolume: parsed.data.musicVolume,
+      voiceoverVolume: parsed.data.voiceoverVolume,
+      includeSourceAudio: parsed.data.includeSourceAudio,
+      sourceAudioVolume: parsed.data.sourceAudioVolume,
+      cleanAudio: parsed.data.cleanAudio,
+      normalizeAudio: parsed.data.normalizeAudio,
+      subtitleSrt: subtitleTrack.normalized,
       textOverlay: parsed.data.textOverlay,
       textPosition: parsed.data.textPosition,
       includeBrandLogo: parsed.data.includeBrandLogo,
@@ -581,6 +770,7 @@ export function createVideoRouter({
           endSeconds: clip.endSeconds,
         })),
         musicStorageKey: parsed.data.musicAssetId ? byId.get(parsed.data.musicAssetId) ?? null : null,
+        voiceoverStorageKey: parsed.data.voiceoverAssetId ? byId.get(parsed.data.voiceoverAssetId) ?? null : null,
         logoStorageKey,
         settings,
       },
@@ -593,15 +783,15 @@ export function createVideoRouter({
     if (!parsed.success) throw new VideoApiError(400, "Choose a project image and valid generation settings.");
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    ownerProject(projectId, user.id, true);
+    await ownerProject(projectId, user.id, true);
     const image = parsed.data.sourceType === "approved"
-      ? database.prepare(`
+      ? await database.prepare(`
           SELECT result_storage_key AS storageKey FROM processing_jobs j
           JOIN projects p ON p.id = j.project_id
           WHERE j.id = ? AND j.project_id = ? AND p.owner_id = ? AND j.stage = 'cleaning'
             AND j.status = 'completed' AND j.approval_status = 'approved'
         `).get(parsed.data.imageId, projectId, user.id) as { storageKey: string | null } | undefined
-      : database.prepare(`
+      : await database.prepare(`
           SELECT m.storage_key AS storageKey FROM media m JOIN projects p ON p.id = m.project_id
           WHERE m.id = ? AND m.project_id = ? AND p.owner_id = ?
         `).get(parsed.data.imageId, projectId, user.id) as { storageKey: string } | undefined;
@@ -637,18 +827,18 @@ export function createVideoRouter({
     }]));
   });
 
-  router.get("/projects/:projectId/jobs", (request, response) => {
+  router.get("/projects/:projectId/jobs", async (request, response) => {
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    ownerProject(projectId, user.id);
-    const rows = database.prepare(`${videoJobSelect}
+    await ownerProject(projectId, user.id);
+    const rows = await database.prepare(`${videoJobSelect}
       WHERE j.project_id = ? AND j.owner_id = ? ORDER BY j.created_at DESC LIMIT 50`)
       .all(projectId, user.id) as Array<Record<string, unknown>>;
     response.json(rows.map(mapJob));
   });
-  router.get("/jobs/:jobId", (request, response) => {
+  router.get("/jobs/:jobId",  async(request, response) => {
     const user = currentUser(response);
-    response.json(mapJob(getJobForOwner(routeParam(request, "jobId"), user.id)));
+    response.json(mapJob(await getJobForOwner(routeParam(request, "jobId"), user.id)));
   });
   router.post("/jobs/:jobId/refresh", async (request, response) => {
     const user = currentUser(response);
@@ -656,12 +846,12 @@ export function createVideoRouter({
   });
   router.get("/jobs/:jobId/logs", async (request, response) => {
     const user = currentUser(response);
-    getJobForOwner(routeParam(request, "jobId"), user.id);
+    await getJobForOwner(routeParam(request, "jobId"), user.id);
     if (provider) {
       response.json(await provider.getLogs(routeParam(request, "jobId")));
       return;
     }
-    const rows = database.prepare(`
+    const rows = await database.prepare(`
       SELECT id, level, message, created_at AS createdAt FROM video_job_logs
       WHERE job_id = ? ORDER BY created_at
     `).all(routeParam(request, "jobId")) as VideoJobLog[];
@@ -669,7 +859,7 @@ export function createVideoRouter({
   });
   router.post("/jobs/:jobId/retry", async (request, response) => {
     const user = currentUser(response);
-    const row = getJobForOwner(routeParam(request, "jobId"), user.id);
+    const row = await getJobForOwner(routeParam(request, "jobId"), user.id);
     if (row.status !== "failed") throw new VideoApiError(409, "Only failed video jobs can be retried.");
     if (!provider) throw new VideoApiError(503, "Video worker is not configured.");
     try {
@@ -677,12 +867,12 @@ export function createVideoRouter({
     } catch (error) {
       throw new VideoApiError(502, error instanceof Error ? error.message : "The video worker could not retry this job.");
     }
-    database.prepare(`
+    await database.prepare(`
       UPDATE video_jobs SET status = 'queued', progress = 0, error_message = NULL, updated_at = ?
       WHERE id = ? AND owner_id = ?
     `).run(new Date().toISOString(), routeParam(request, "jobId"), user.id);
-    appendLog(routeParam(request, "jobId"), "info", "Retry requested by the user.");
-    logActivity(database, user.id, "video.processing.retry_requested", "video-job", routeParam(request, "jobId"), {
+    await appendLog(routeParam(request, "jobId"), "info", "Retry requested by the user.");
+    await logActivity(database, user.id, "video.processing.retry_requested", "video-job", routeParam(request, "jobId"), {
       projectId: String(row.projectId),
       jobType: String(row.type),
     });
@@ -690,7 +880,7 @@ export function createVideoRouter({
   });
   router.post("/jobs/:jobId/regenerate", async (request, response) => {
     const user = currentUser(response);
-    const previous = getJobForOwner(routeParam(request, "jobId"), user.id);
+    const previous = await getJobForOwner(routeParam(request, "jobId"), user.id);
     if (previous.status !== "completed" || !previous.resultStorageKey) {
       throw new VideoApiError(409, "Only completed video outputs can be regenerated.");
     }
@@ -700,10 +890,10 @@ export function createVideoRouter({
       id: randomUUID(),
       outputKey: `${randomUUID()}.mp4`,
     };
-    const assetIds = (database.prepare(`
+    const assetIds = (await database.prepare(`
       SELECT asset_id AS assetId FROM video_job_assets WHERE job_id = ?
     `).all(previous.id) as Array<{ assetId: string }>).map((asset) => asset.assetId);
-    const photoSources = database.prepare(`
+    const photoSources = await database.prepare(`
       SELECT source_type AS sourceType, media_id AS mediaId, processing_job_id AS processingJobId
       FROM video_job_photo_sources WHERE job_id = ?
     `).all(previous.id) as VideoPhotoSourceRef[];
@@ -716,36 +906,36 @@ export function createVideoRouter({
       photoSources,
     ));
   });
-  router.patch("/jobs/:jobId/review", (request, response) => {
+  router.patch("/jobs/:jobId/review", async (request, response) => {
     const parsed = z.object({ status: z.enum(["approved", "rejected"]) }).strict().safeParse(request.body);
     if (!parsed.success) throw new VideoApiError(400, "Choose approved or rejected.");
     const user = currentUser(response);
-    const row = getJobForOwner(routeParam(request, "jobId"), user.id);
+    const row = await getJobForOwner(routeParam(request, "jobId"), user.id);
     if (row.status !== "completed") throw new VideoApiError(409, "Only completed video outputs can be reviewed.");
     const now = new Date().toISOString();
-    database.transaction(() => {
-      database.prepare(`
+    await database.transaction(async () => {
+      await database.prepare(`
         UPDATE video_jobs SET review_status = ?, updated_at = ? WHERE id = ? AND owner_id = ?
       `).run(parsed.data.status, now, routeParam(request, "jobId"), user.id);
-      database.prepare(`
+      await database.prepare(`
         UPDATE asset_reviews SET status = ?, reviewed_at = ?, reviewed_by = ?, updated_at = ?
         WHERE version_id = ? AND owner_id = ?
       `).run(parsed.data.status, now, user.id, now, routeParam(request, "jobId"), user.id);
       if (parsed.data.status === "rejected") {
-        setProjectWorkflowStatus(database, String(row.projectId), "changes-requested");
+        await setProjectWorkflowStatus(database, String(row.projectId), "changes-requested");
       } else {
-        setProjectWorkflowStatus(database, String(row.projectId), projectReviewWorkflowStatus(database, String(row.projectId)));
+        await setProjectWorkflowStatus(database, String(row.projectId), await projectReviewWorkflowStatus(database, String(row.projectId)));
       }
-      logActivity(database, user.id, `video.review.${parsed.data.status}`, "video-job", routeParam(request, "jobId"), {
+      await logActivity(database, user.id, `video.review.${parsed.data.status}`, "video-job", routeParam(request, "jobId"), {
         projectId: String(row.projectId),
       });
     })();
-    appendLog(routeParam(request, "jobId"), "info", `Video output ${parsed.data.status} by a user.`);
-    response.json(mapJob(getJobForOwner(routeParam(request, "jobId"), user.id)));
+    await appendLog(routeParam(request, "jobId"), "info", `Video output ${parsed.data.status} by a user.`);
+    response.json(mapJob(await getJobForOwner(routeParam(request, "jobId"), user.id)));
   });
-  router.get("/jobs/:jobId/result", (request, response, next) => {
+  router.get("/jobs/:jobId/result",  async(request, response, next) => {
     const user = currentUser(response);
-    const row = getJobForOwner(routeParam(request, "jobId"), user.id);
+    const row = await getJobForOwner(routeParam(request, "jobId"), user.id);
     if (row.status !== "completed" || !row.resultStorageKey) {
       next(new VideoApiError(404, "Completed video output not found."));
       return;
@@ -789,6 +979,21 @@ async function hashFile(filePath: string): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer);
   return hash.digest("hex");
+}
+
+async function readStreamWithLimit(stream: Readable, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of stream) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.length;
+    if (totalBytes > maxBytes) {
+      stream.destroy();
+      throw new VideoApiError(413, "Transcription audio exceeds the 25 MB limit.");
+    }
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks, totalBytes);
 }
 
 function safeOriginalName(name: string): string {

@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS video_assets (
   id TEXT PRIMARY KEY NOT NULL,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
-  kind TEXT NOT NULL CHECK (kind IN ('clip', 'music')),
+  kind TEXT NOT NULL CHECK (kind IN ('clip', 'music', 'voiceover')),
   original_name TEXT NOT NULL CHECK (length(original_name) BETWEEN 1 AND 255),
   storage_key TEXT NOT NULL UNIQUE,
   mime_type TEXT NOT NULL CHECK (mime_type IN (

@@ -292,7 +292,7 @@ export interface DashboardMetrics {
   recentProjects: Project[];
 }
 
-export type VideoAssetKind = "clip" | "music";
+export type VideoAssetKind = "clip" | "music" | "voiceover";
 export type VideoPreset = "instagram-reels" | "youtube-shorts" | "youtube-video" | "square";
 export type VideoJobType = "render" | "image-to-video";
 export type VideoJobStatus = "queued" | "running" | "completed" | "failed";
@@ -309,6 +309,78 @@ export interface VideoAsset {
   sha256: string;
   createdAt: string;
   fileUrl: string;
+}
+
+export interface AudioTranscriptionRecord {
+  id: string;
+  projectId: string;
+  sourceAssetId: string;
+  text: string;
+  subtitlesSrt: string;
+  language: string | null;
+  model: string;
+  createdAt: string;
+}
+
+export interface AudioStudioCapabilities {
+  transcriptionConfigured: boolean;
+  speechConfigured: boolean;
+  message: string;
+}
+
+export type SocialProvider = "instagram" | "youtube";
+
+export interface SocialProviderCapability {
+  provider: SocialProvider;
+  configured: boolean;
+  oauthConfigured: boolean;
+  publishingConfigured: boolean;
+  connected: boolean;
+  message: string;
+}
+
+export interface SocialAccount {
+  id: string;
+  provider: SocialProvider;
+  providerAccountId: string;
+  displayName: string;
+  connectedAt: string;
+}
+
+export interface SocialPostContent {
+  text: string;
+  mediaUrls?: string[];
+}
+
+export interface SocialPost {
+  id: string;
+  accountId: string;
+  provider: SocialProvider;
+  content: SocialPostContent;
+  contentHash: string;
+  status: "draft" | "scheduled" | "queued" | "published" | "failed";
+  scheduledAt: string | null;
+  approvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SocialPublicationJob {
+  id: string;
+  postId: string;
+  status: "queued" | "running" | "published" | "failed";
+  errorMessage: string | null;
+  providerPostId: string | null;
+  providerPostUrl: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface SocialPublishingAnalytics {
+  postsByStatus: Record<SocialPost["status"], number>;
+  jobsByStatus: Record<SocialPublicationJob["status"], number>;
+  totalPosts: number;
+  totalJobs: number;
 }
 
 export interface VideoClipEdit {
@@ -328,6 +400,13 @@ export interface VideoRenderSettings {
   saturation: number;
   musicAssetId: string | null;
   musicVolume: number;
+  voiceoverAssetId: string | null;
+  voiceoverVolume: number;
+  includeSourceAudio: boolean;
+  sourceAudioVolume: number;
+  cleanAudio: boolean;
+  normalizeAudio: boolean;
+  subtitleSrt: string;
   textOverlay: string;
   textPosition: "top" | "center" | "bottom";
   includeBrandLogo: boolean;

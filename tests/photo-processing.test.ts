@@ -8,10 +8,12 @@ import request from "supertest";
 import { createApp } from "../server/app";
 import { createDatabase } from "../server/db";
 import type { PhotoProcessorRequest, PhotoProcessorResult, PhotoProcessingProvider } from "../server/photo-processing";
+import { adaptSqliteDatabase } from "./sqlite-database-adapter";
 
 const root = mkdtempSync(path.join(tmpdir(), "thrayee-photo-api-test-"));
 const storagePath = path.join(root, "originals");
 const database: Database.Database = createDatabase(path.join(root, "studio.sqlite"));
+const appDatabase = adaptSqliteDatabase(database);
 const setupToken = "photo-api-test-setup-secret-at-least-32-characters";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=", "base64");
 const submitted = new Map<string, PhotoProcessorRequest>();
@@ -38,7 +40,7 @@ const processor: PhotoProcessingProvider = {
   async retry() {},
 };
 const app = createApp({
-  database,
+  database: appDatabase,
   storagePath,
   maxUploadBytes: 1024 * 1024,
   setupToken,

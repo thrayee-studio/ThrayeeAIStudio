@@ -1,5 +1,4 @@
 import express, { type ErrorRequestHandler, type Request, type RequestHandler, type Response } from "express";
-import Database from "better-sqlite3";
 import { rateLimit } from "express-rate-limit";
 import multer from "multer";
 import { fileTypeFromBuffer, fileTypeFromFile } from "file-type";
@@ -45,6 +44,9 @@ import {
   type VideoProcessingProvider,
 } from "./video-processing.js";
 import { createVideoRouter } from "./video.js";
+import { createAudioAiProviderFromEnv, type AudioAiProvider } from "./audio-ai.js";
+import { createSocialPublishingRouter } from "./social-publishing-router.js";
+import { SocialPublishingService } from "./social-publishing.js";
 import { logActivity } from "./activity.js";
 import {
   createAssetReview,
@@ -52,6 +54,7 @@ import {
   setProjectWorkflowStatus,
 } from "./review-store.js";
 import { createWorkflowRouter } from "./workflow.js";
+import type { DatabaseClient } from "./database-client.js";
 
 const sessionCookieName = "thrayee_session";
 const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
@@ -153,7 +156,7 @@ class ApiError extends Error {
 }
 
 export interface AppOptions {
-  database: Database.Database;
+  database: DatabaseClient;
   storagePath: string;
   maxUploadBytes: number;
   maxVideoUploadBytes?: number;
@@ -163,6 +166,8 @@ export interface AppOptions {
   photoProcessor?: PhotoProcessingProvider;
   textProvider?: TextGenerationProvider | null;
   videoProcessor?: VideoProcessingProvider | null;
+  audioProvider?: AudioAiProvider | null;
+  socialPublishing?: SocialPublishingService | null;
 }
 
 interface SessionRow {
@@ -259,13 +264,13 @@ async function streamToBuffer(stream: Readable): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-function logProcessingJob(
-  database: Database.Database,
+async function logProcessingJob(
+  database: DatabaseClient,
   jobId: string,
   level: ProcessingJobLog["level"],
   message: string,
-): void {
-  database.prepare(`
+): Promise<void> {
+  await database.prepare(`
     INSERT INTO processing_job_logs (id, job_id, level, message, created_at)
     VALUES (?, ?, ?, ?, ?)
   `).run(randomUUID(), jobId, level, message.slice(0, 1000), new Date().toISOString());
@@ -300,7 +305,8 @@ function mapPhotoJob(row: Record<string, unknown>): PhotoProcessingJob {
 }
 
 function isUniqueConstraint(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "SQLITE_CONSTRAINT_UNIQUE";
+  return error instanceof Error && "code" in error
+    && (error.code === "ER_DUP_ENTRY" || error.code === "SQLITE_CONSTRAINT_UNIQUE");
 }
 
 function projectQuery(): string {
@@ -350,6 +356,8 @@ export function createApp({
   photoProcessor: configuredPhotoProcessor,
   textProvider: configuredTextProvider,
   videoProcessor: configuredVideoProcessor,
+  audioProvider: configuredAudioProvider,
+  socialPublishing: configuredSocialPublishing,
 }: AppOptions) {
   const app = express();
   const storageDirectory = path.resolve(storagePath);
@@ -363,6 +371,12 @@ export function createApp({
   const videoProcessor = configuredVideoProcessor === undefined
     ? createVideoProcessingProviderFromEnv()
     : configuredVideoProcessor ?? undefined;
+  const audioProvider = configuredAudioProvider === undefined
+    ? createAudioAiProviderFromEnv()
+    : configuredAudioProvider ?? undefined;
+  const socialPublishing = configuredSocialPublishing === undefined
+    ? new SocialPublishingService(database)
+    : configuredSocialPublishing ?? undefined;
 
   app.disable("x-powered-by");
   app.use(express.json({ limit: "32kb" }));
@@ -372,13 +386,16 @@ export function createApp({
   });
   app.use("/api", (request, response, next) => {
     const fetchSite = request.get("sec-fetch-site");
-    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    // The top-level OAuth return is protected by its one-time, user-bound state token.
+    const isOAuthCallback = request.method === "GET"
+      && /^\/api\/social\/oauth\/(?:instagram|youtube)\/callback$/.test(request.originalUrl.split("?")[0] ?? "");
+    if (!isOAuthCallback && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
       response.status(403).json({ error: "Cross-site requests are not allowed." });
       return;
     }
     const origin = request.get("origin");
     const host = request.get("host");
-    if (origin) {
+    if (!isOAuthCallback && origin) {
       if (!host) {
         response.status(403).json({ error: "Request host is required for origin validation." });
         return;
@@ -409,25 +426,25 @@ export function createApp({
     next();
   });
 
-  const requireAuth: RequestHandler = (request, response, next) => {
+  const requireAuth: RequestHandler = async (request, response, next) => {
     const token = readCookie(request, sessionCookieName);
     if (!token || !/^[A-Za-z0-9_-]{40,60}$/.test(token)) {
       response.status(401).json({ error: "Sign in to continue." });
       return;
     }
-    const row = database.prepare(`
+    const row = await database.prepare(`
       SELECT s.token_hash, s.expires_at, u.id AS user_id, u.email,
         u.display_name, u.role
       FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ?
     `).get(hashToken(token)) as SessionRow | undefined;
     if (!row || row.expires_at <= Date.now()) {
-      database.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
+      await database.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
       clearSessionCookie(response, secureCookies);
       response.status(401).json({ error: "Your session has expired. Sign in again." });
       return;
     }
-    database.prepare("UPDATE sessions SET last_used_at = ? WHERE token_hash = ?")
+    await database.prepare("UPDATE sessions SET last_used_at = ? WHERE token_hash = ?")
       .run(Date.now(), row.token_hash);
     response.locals.user = {
       id: row.user_id,
@@ -439,11 +456,11 @@ export function createApp({
   };
 
   const currentUser = (response: Response) => response.locals.user as AuthUser;
-  const createSession = (userId: string): string => {
+  const createSession = async (userId: string): Promise<string> => {
     const token = randomBytes(32).toString("base64url");
     const now = Date.now();
-    database.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
-    database.prepare(`
+    await database.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now);
+    await database.prepare(`
       INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_used_at)
       VALUES (?, ?, ?, ?, ?)
     `).run(hashToken(token), userId, new Date(now).toISOString(), now + sessionLifetimeMs, now);
@@ -465,7 +482,7 @@ export function createApp({
 
   app.get("/api/health", async (_request, response, next) => {
     try {
-      database.prepare("SELECT 1").get();
+      await database.prepare("SELECT 1").get();
       await storage.check();
       response.json({ status: "ok" });
     } catch (error) {
@@ -492,8 +509,8 @@ export function createApp({
     JOIN projects p ON p.id = j.project_id
     JOIN media m ON m.id = j.media_id
   `;
-  const photoJobForOwner = (jobId: string, ownerId: string) =>
-    database.prepare(`${photoJobSelect} WHERE j.id = ? AND p.owner_id = ?`)
+  const photoJobForOwner = async (jobId: string, ownerId: string) =>
+    await database.prepare(`${photoJobSelect} WHERE j.id = ? AND p.owner_id = ?`)
       .get(jobId, ownerId) as Record<string, unknown> | undefined;
 
   const saveProcessingAsset = async (
@@ -556,7 +573,7 @@ export function createApp({
   };
 
   const refreshPhotoJob = async (jobId: string, ownerId: string) => {
-    const row = photoJobForOwner(jobId, ownerId);
+    const row = await photoJobForOwner(jobId, ownerId);
     if (!row) throw new ApiError(404, "Photo processing job not found.");
     const providerJobId = row.providerJobId ? String(row.providerJobId) : "";
     if (!photoProcessor || !providerJobId || !["queued", "running"].includes(String(row.status))) {
@@ -566,11 +583,11 @@ export function createApp({
       const result = await photoProcessor.getStatus(providerJobId);
       if (result.status === "failed") {
         const message = result.error || "The GPU processor reported a failure.";
-        database.prepare(`
+        await database.prepare(`
           UPDATE processing_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
         `).run(message, new Date().toISOString(), jobId);
-        logProcessingJob(database, jobId, "error", message);
-        logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
+        await logProcessingJob(database, jobId, "error", message);
+        await logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
           projectId: String(row.projectId),
           mediaId: String(row.mediaId),
           stage: String(row.stage),
@@ -610,14 +627,14 @@ export function createApp({
             assetsToStore.push({ role, ...saved });
           }
           const now = new Date().toISOString();
-          database.transaction(() => {
+          await database.transaction(async () => {
             for (const asset of assetsToStore) {
-              database.prepare(`UPDATE processing_jobs SET ${assetColumns[asset.role]} = ? WHERE id = ?`)
+              await database.prepare(`UPDATE processing_jobs SET ${assetColumns[asset.role]} = ? WHERE id = ?`)
                 .run(asset.key, jobId);
-              database.prepare(`UPDATE processing_jobs SET ${mimeColumns[asset.role]} = ? WHERE id = ?`)
+              await database.prepare(`UPDATE processing_jobs SET ${mimeColumns[asset.role]} = ? WHERE id = ?`)
                 .run(asset.mimeType, jobId);
             }
-            database.prepare(`
+            await database.prepare(`
               UPDATE processing_jobs
               SET status = 'completed', error_message = NULL, model_name = ?, model_version = ?,
                   completed_at = ?, updated_at = ?
@@ -628,7 +645,7 @@ export function createApp({
               if (!processed || !row.mediaId || !row.ownerId) {
                 throw new ApiError(502, "Completed cleaning job is missing its project media owner.");
               }
-              createAssetReview(database, {
+              await createAssetReview(database, {
                 projectId: String(row.projectId),
                 ownerId: String(row.ownerId),
                 assetType: "photo-processed",
@@ -650,9 +667,9 @@ export function createApp({
                 },
                 createdAt: now,
               });
-              setProjectWorkflowStatus(database, String(row.projectId), "ready-for-review");
+              await setProjectWorkflowStatus(database, String(row.projectId), "ready-for-review");
             }
-            logActivity(database, ownerId, "photo-processing.completed", "processing-job", jobId, {
+            await logActivity(database, ownerId, "photo-processing.completed", "processing-job", jobId, {
               projectId: String(row.projectId),
               mediaId: String(row.mediaId),
               stage,
@@ -660,46 +677,46 @@ export function createApp({
               modelVersion: result.modelVersion ?? null,
             });
           })();
-          logProcessingJob(database, jobId, "info", `${stage === "analysis" ? "Analysis and mask" : "Cleaned image"} completed.`);
+          await logProcessingJob(database, jobId, "info", `${stage === "analysis" ? "Analysis and mask" : "Cleaned image"} completed.`);
         } catch (error) {
           await Promise.all(savedKeys.map((key) => storage.delete(key)));
           throw error;
         }
       } else {
-        database.prepare(`
+        await database.prepare(`
           UPDATE processing_jobs SET status = ?, updated_at = ? WHERE id = ?
         `).run(result.status, new Date().toISOString(), jobId);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "The GPU processing service could not be reached.";
-      database.prepare(`
+      await database.prepare(`
         UPDATE processing_jobs SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
       `).run(message, new Date().toISOString(), jobId);
-      logProcessingJob(database, jobId, "error", message);
-      logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
+      await logProcessingJob(database, jobId, "error", message);
+      await logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
         projectId: String(row.projectId),
         mediaId: String(row.mediaId),
         stage: String(row.stage),
       });
     }
-    const updated = photoJobForOwner(jobId, ownerId);
+    const updated = await photoJobForOwner(jobId, ownerId);
     if (!updated) throw new ApiError(404, "Photo processing job not found.");
     return mapPhotoJob(updated);
   };
 
   const sendPhotoJobToProcessor = async (jobId: string, ownerId: string) => {
-    const row = photoJobForOwner(jobId, ownerId);
+    const row = await photoJobForOwner(jobId, ownerId);
     if (!row) throw new ApiError(404, "Photo processing job not found.");
     const now = new Date().toISOString();
     if (!photoProcessor) {
       const message = "GPU processing service is not configured. Set GPU_SERVICE_URL and GPU_SERVICE_TOKEN to enable photo cleaning.";
-      database.prepare(`
+      await database.prepare(`
         UPDATE processing_jobs
         SET status = 'failed', error_message = ?, attempt_count = attempt_count + 1, updated_at = ?
         WHERE id = ?
       `).run(message, now, jobId);
-      logProcessingJob(database, jobId, "error", message);
-      logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
+      await logProcessingJob(database, jobId, "error", message);
+      await logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
         projectId: String(row.projectId),
         mediaId: String(row.mediaId),
         stage: String(row.stage),
@@ -717,27 +734,27 @@ export function createApp({
         maskEdits: JSON.parse(String(row.maskEditsJson)) as MaskStroke[],
       };
       if (request.stage === "cleaning" && row.parentJobId) {
-        const parent = photoJobForOwner(String(row.parentJobId), ownerId);
+        const parent = await photoJobForOwner(String(row.parentJobId), ownerId);
         if (!parent?.maskStorageKey) throw new ApiError(409, "The analysis mask is no longer available. Run analysis again.");
         request.maskBase64 = (await streamToBuffer(storage.openReadStream(String(parent.maskStorageKey)))).toString("base64");
       }
       const providerJobId = await photoProcessor.submit(request);
-      database.prepare(`
+      await database.prepare(`
         UPDATE processing_jobs
         SET provider_job_id = ?, status = 'queued', error_message = NULL,
             attempt_count = attempt_count + 1, updated_at = ?
         WHERE id = ?
       `).run(providerJobId, new Date().toISOString(), jobId);
-      logProcessingJob(database, jobId, "info", `${request.stage === "analysis" ? "Analysis" : "Cleaning"} submitted to GPU queue.`);
+      await logProcessingJob(database, jobId, "info", `${request.stage === "analysis" ? "Analysis" : "Cleaning"} submitted to GPU queue.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unable to submit the photo to the GPU service.";
-      database.prepare(`
+      await database.prepare(`
         UPDATE processing_jobs
         SET status = 'failed', error_message = ?, attempt_count = attempt_count + 1, updated_at = ?
         WHERE id = ?
       `).run(message, new Date().toISOString(), jobId);
-      logProcessingJob(database, jobId, "error", message);
-      logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
+      await logProcessingJob(database, jobId, "error", message);
+      await logActivity(database, ownerId, "photo-processing.failed", "processing-job", jobId, {
         projectId: String(row.projectId),
         mediaId: String(row.mediaId),
         stage: String(row.stage),
@@ -754,13 +771,13 @@ export function createApp({
     });
   });
 
-  app.get("/api/projects/:projectId/photo-jobs", requireAuth, (request, response) => {
+  app.get("/api/projects/:projectId/photo-jobs", requireAuth, async (request, response) => {
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    const project = database.prepare("SELECT 1 FROM projects WHERE id = ? AND owner_id = ?")
+    const project = await database.prepare("SELECT 1 FROM projects WHERE id = ? AND owner_id = ?")
       .get(projectId, user.id);
     if (!project) throw new ApiError(404, "Project not found.");
-    const rows = database.prepare(`${photoJobSelect}
+    const rows = await database.prepare(`${photoJobSelect}
       WHERE j.project_id = ? AND p.owner_id = ? ORDER BY j.created_at DESC LIMIT 50`)
       .all(projectId, user.id) as Record<string, unknown>[];
     response.json(rows.map(mapPhotoJob));
@@ -771,11 +788,11 @@ export function createApp({
     if (!parsed.success) throw new ApiError(400, "Choose a project image and valid processing settings.");
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    const project = database.prepare(`
+    const project = await database.prepare(`
       SELECT id FROM projects WHERE id = ? AND owner_id = ? AND archived_at IS NULL
     `).get(projectId, user.id);
     if (!project) throw new ApiError(404, "Active project not found.");
-    const media = database.prepare(`
+    const media = await database.prepare(`
       SELECT m.id, m.storage_key AS storageKey, m.original_name AS originalName,
         m.mime_type AS mimeType, m.width, m.height
       FROM media m JOIN projects p ON p.id = m.project_id
@@ -788,7 +805,7 @@ export function createApp({
     let parentJobId: string | null = null;
     if (parsed.data.stage === "cleaning") {
       if (!parsed.data.parentJobId) throw new ApiError(400, "Review a completed analysis mask before cleaning.");
-      const parent = database.prepare(`
+      const parent = await database.prepare(`
         SELECT id FROM processing_jobs
         WHERE id = ? AND project_id = ? AND media_id = ? AND stage = 'analysis'
           AND status = 'completed' AND mask_storage_key IS NOT NULL
@@ -801,8 +818,8 @@ export function createApp({
 
     const id = randomUUID();
     const now = new Date().toISOString();
-    database.transaction(() => {
-      database.prepare(`
+    await database.transaction(async () => {
+      await database.prepare(`
         INSERT INTO processing_jobs (
           id, project_id, media_id, job_type, status, attempt_count, created_at, updated_at,
           stage, parent_job_id, settings_json, mask_edits_json, approval_status
@@ -811,23 +828,23 @@ export function createApp({
         id, projectId, media.id, now, now, parsed.data.stage, parentJobId,
         JSON.stringify(parsed.data.settings), JSON.stringify(parsed.data.maskEdits),
       );
-      logProcessingJob(database, id, "info", `${parsed.data.stage === "analysis" ? "Analysis" : "Cleaning"} requested by the user.`);
-      logActivity(database, user.id, "photo-processing.requested", "processing-job", id, {
+      await logProcessingJob(database, id, "info", `${parsed.data.stage === "analysis" ? "Analysis" : "Cleaning"} requested by the user.`);
+      await logActivity(database, user.id, "photo-processing.requested", "processing-job", id, {
         projectId,
         mediaId: media.id,
         stage: parsed.data.stage,
       });
-      setProjectWorkflowStatus(database, projectId, "processing");
+      await setProjectWorkflowStatus(database, projectId, "processing");
     })();
     await sendPhotoJobToProcessor(id, user.id);
-    const row = photoJobForOwner(id, user.id);
+    const row = await photoJobForOwner(id, user.id);
     if (!row) throw new ApiError(500, "The photo processing job could not be loaded.");
     response.status(201).json(mapPhotoJob(row));
   });
 
-  app.get("/api/photo-jobs/:jobId", requireAuth, (request, response) => {
+  app.get("/api/photo-jobs/:jobId", requireAuth,  async(request, response) => {
     const user = currentUser(response);
-    const row = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    const row = await photoJobForOwner(routeParam(request, "jobId"), user.id);
     if (!row) throw new ApiError(404, "Photo processing job not found.");
     response.json(mapPhotoJob(row));
   });
@@ -839,15 +856,15 @@ export function createApp({
 
   app.post("/api/photo-jobs/:jobId/regenerate", requireAuth, async (request, response) => {
     const user = currentUser(response);
-    const previous = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    const previous = await photoJobForOwner(routeParam(request, "jobId"), user.id);
     if (!previous) throw new ApiError(404, "Photo processing job not found.");
     if (previous.stage !== "cleaning" || previous.status !== "completed") {
       throw new ApiError(409, "Only completed cleaned images can be regenerated.");
     }
     const id = randomUUID();
     const now = new Date().toISOString();
-    database.transaction(() => {
-      database.prepare(`
+    await database.transaction(async () => {
+      await database.prepare(`
         INSERT INTO processing_jobs (
           id, project_id, media_id, job_type, status, attempt_count, created_at, updated_at,
           stage, parent_job_id, settings_json, mask_edits_json, approval_status
@@ -856,15 +873,15 @@ export function createApp({
         id, previous.projectId, previous.mediaId, now, now,
         previous.parentJobId, String(previous.settingsJson), String(previous.maskEditsJson),
       );
-      logProcessingJob(database, id, "info", "Regeneration requested from a reviewed asset.");
-      logActivity(database, user.id, "photo-processing.regenerated", "processing-job", id, {
+      await logProcessingJob(database, id, "info", "Regeneration requested from a reviewed asset.");
+      await logActivity(database, user.id, "photo-processing.regenerated", "processing-job", id, {
         parentJobId: String(previous.id),
         projectId: String(previous.projectId),
       });
-      setProjectWorkflowStatus(database, String(previous.projectId), "processing");
+      await setProjectWorkflowStatus(database, String(previous.projectId), "processing");
     })();
     await sendPhotoJobToProcessor(id, user.id);
-    const row = photoJobForOwner(id, user.id);
+    const row = await photoJobForOwner(id, user.id);
     if (!row) throw new ApiError(500, "The regenerated photo processing job could not be loaded.");
     response.status(202).json(mapPhotoJob(row));
   });
@@ -872,29 +889,29 @@ export function createApp({
   app.post("/api/photo-jobs/:jobId/retry", requireAuth, async (request, response) => {
     const user = currentUser(response);
     const jobId = routeParam(request, "jobId");
-    const row = photoJobForOwner(jobId, user.id);
+    const row = await photoJobForOwner(jobId, user.id);
     if (!row) throw new ApiError(404, "Photo processing job not found.");
     if (row.status !== "failed") throw new ApiError(409, "Only failed photo jobs can be retried.");
-    logActivity(database, user.id, "photo-processing.retry_requested", "processing-job", jobId, {
+    await logActivity(database, user.id, "photo-processing.retry_requested", "processing-job", jobId, {
       projectId: String(row.projectId),
       stage: String(row.stage),
     });
     if (photoProcessor && row.providerJobId) {
       try {
         await photoProcessor.retry(String(row.providerJobId));
-        database.prepare(`
+        await database.prepare(`
           UPDATE processing_jobs
           SET status = 'queued', error_message = NULL, attempt_count = attempt_count + 1, updated_at = ?
           WHERE id = ?
         `).run(new Date().toISOString(), jobId);
-        logProcessingJob(database, jobId, "info", "Retry requested by the user.");
+        await logProcessingJob(database, jobId, "info", "Retry requested by the user.");
       } catch (error) {
         const message = error instanceof Error ? error.message : "The GPU service could not retry this job.";
-        database.prepare(`
+        await database.prepare(`
           UPDATE processing_jobs SET error_message = ?, attempt_count = attempt_count + 1, updated_at = ? WHERE id = ?
         `).run(message, new Date().toISOString(), jobId);
-        logProcessingJob(database, jobId, "error", message);
-        logActivity(database, user.id, "photo-processing.retry_failed", "processing-job", jobId, {
+        await logProcessingJob(database, jobId, "error", message);
+        await logActivity(database, user.id, "photo-processing.retry_failed", "processing-job", jobId, {
           projectId: String(row.projectId),
           stage: String(row.stage),
         });
@@ -902,59 +919,59 @@ export function createApp({
     } else {
       await sendPhotoJobToProcessor(jobId, user.id);
     }
-    const updated = photoJobForOwner(jobId, user.id);
+    const updated = await photoJobForOwner(jobId, user.id);
     if (!updated) throw new ApiError(404, "Photo processing job not found.");
     response.json(mapPhotoJob(updated));
   });
 
-  app.patch("/api/photo-jobs/:jobId/approval", requireAuth, (request, response) => {
+  app.patch("/api/photo-jobs/:jobId/approval", requireAuth, async (request, response) => {
     const parsed = photoApprovalInput.safeParse(request.body);
     if (!parsed.success) throw new ApiError(400, "Choose approve or reject.");
     const user = currentUser(response);
-    const row = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    const row = await photoJobForOwner(routeParam(request, "jobId"), user.id);
     if (!row) throw new ApiError(404, "Photo processing job not found.");
     if (row.stage !== "cleaning" || row.status !== "completed" || !row.resultStorageKey) {
       throw new ApiError(409, "Only completed cleaned images can be approved or rejected.");
     }
     const decidedAt = new Date().toISOString();
-    database.prepare(`
+    await database.prepare(`
       UPDATE processing_jobs SET approval_status = ?, approved_at = ?, updated_at = ? WHERE id = ?
     `).run(parsed.data.status, decidedAt, decidedAt, row.id);
-    database.prepare(`
+    await database.prepare(`
       UPDATE asset_reviews
       SET status = ?, reviewed_at = ?, reviewed_by = ?, updated_at = ?
       WHERE version_id = ? AND owner_id = ?
     `).run(parsed.data.status, decidedAt, user.id, decidedAt, row.id, user.id);
     if (parsed.data.status === "rejected") {
-      setProjectWorkflowStatus(database, String(row.projectId), "changes-requested");
+      await setProjectWorkflowStatus(database, String(row.projectId), "changes-requested");
     } else {
-      setProjectWorkflowStatus(database, String(row.projectId), projectReviewWorkflowStatus(database, String(row.projectId)));
+      await setProjectWorkflowStatus(database, String(row.projectId), await projectReviewWorkflowStatus(database, String(row.projectId)));
     }
-    logProcessingJob(database, String(row.id), "info", `Image ${parsed.data.status} by the user.`);
-    logActivity(database, user.id, `photo-processing.${parsed.data.status}`, "processing-job", String(row.id), {
+    await logProcessingJob(database, String(row.id), "info", `Image ${parsed.data.status} by the user.`);
+    await logActivity(database, user.id, `photo-processing.${parsed.data.status}`, "processing-job", String(row.id), {
       projectId: String(row.projectId),
       mediaId: String(row.mediaId),
       versionId: String(row.id),
     });
-    const updated = photoJobForOwner(String(row.id), user.id);
+    const updated = await photoJobForOwner(String(row.id), user.id);
     if (!updated) throw new ApiError(404, "Photo processing job not found.");
     response.json(mapPhotoJob(updated));
   });
 
-  app.get("/api/photo-jobs/:jobId/logs", requireAuth, (request, response) => {
+  app.get("/api/photo-jobs/:jobId/logs", requireAuth, async (request, response) => {
     const user = currentUser(response);
-    const row = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    const row = await photoJobForOwner(routeParam(request, "jobId"), user.id);
     if (!row) throw new ApiError(404, "Photo processing job not found.");
-    const logs = database.prepare(`
+    const logs = await database.prepare(`
       SELECT l.id, l.level, l.message, l.created_at AS createdAt
       FROM processing_job_logs l WHERE l.job_id = ? ORDER BY l.created_at
     `).all(row.id) as ProcessingJobLog[];
     response.json(logs);
   });
 
-  app.get("/api/photo-jobs/:jobId/assets/:role", requireAuth, (request, response, next) => {
+  app.get("/api/photo-jobs/:jobId/assets/:role", requireAuth,  async(request, response, next) => {
     const user = currentUser(response);
-    const row = photoJobForOwner(routeParam(request, "jobId"), user.id);
+    const row = await photoJobForOwner(routeParam(request, "jobId"), user.id);
     if (!row) {
       next(new ApiError(404, "Photo processing job not found."));
       return;
@@ -985,8 +1002,8 @@ export function createApp({
     stream.pipe(response);
   });
 
-  app.get("/api/auth/setup/status", (_request, response) => {
-    const userCount = database.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
+  app.get("/api/auth/setup/status", async (_request, response) => {
+    const userCount = await database.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
     response.json({
       setupRequired: userCount.count === 0,
       setupEnabled: Boolean(setupToken && setupToken.length >= 32),
@@ -1005,20 +1022,20 @@ export function createApp({
     const passwordHash = await createPasswordHash(parsed.data.password);
     const id = randomUUID();
     const now = new Date().toISOString();
-    database.transaction(() => {
-      const currentCount = database.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
+    await database.transaction(async () => {
+      const currentCount = await database.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
       if (currentCount.count > 0) throw new ApiError(409, "Initial setup has already been completed.");
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO users (id, email, display_name, password_hash, role, created_at, updated_at)
         VALUES (?, ?, ?, ?, 'admin', ?, ?)
       `).run(id, parsed.data.email.toLowerCase(), parsed.data.displayName, passwordHash, now, now);
-      database.prepare("UPDATE projects SET owner_id = ? WHERE owner_id IS NULL").run(id);
-      logActivity(database, id, "account.created", "user", id);
+      await database.prepare("UPDATE projects SET owner_id = ? WHERE owner_id IS NULL").run(id);
+      await logActivity(database, id, "account.created", "user", id);
     })();
 
-    const token = createSession(id);
+    const token = await createSession(id);
     setSessionCookie(response, token, secureCookies);
-    const user = database.prepare("SELECT id, email, display_name, role FROM users WHERE id = ?").get(id) as {
+    const user = await database.prepare("SELECT id, email, display_name, role FROM users WHERE id = ?").get(id) as {
       id: string; email: string; display_name: string; role: AuthUser["role"];
     };
     response.status(201).json({ user: safeUser(user) });
@@ -1028,7 +1045,7 @@ export function createApp({
     const parsed = loginInput.safeParse(request.body);
     if (!parsed.success) throw new ApiError(400, "Enter a valid email and password.");
     const email = parsed.data.email.toLowerCase();
-    const row = database.prepare("SELECT id, email, display_name, password_hash, role FROM users WHERE email = ?")
+    const row = await database.prepare("SELECT id, email, display_name, password_hash, role FROM users WHERE email = ?")
       .get(email) as {
         id: string; email: string; display_name: string; password_hash: string; role: AuthUser["role"];
       } | undefined;
@@ -1038,20 +1055,20 @@ export function createApp({
         .equals(Buffer.alloc(64));
     if (!row || !passwordValid) throw new ApiError(401, "Email or password is incorrect.");
 
-    const token = createSession(row.id);
+    const token = await createSession(row.id);
     setSessionCookie(response, token, secureCookies);
-    logActivity(database, row.id, "account.signed_in", "user", row.id);
+    await logActivity(database, row.id, "account.signed_in", "user", row.id);
     response.json({ user: safeUser(row) });
   });
 
-  app.post("/api/auth/logout", (request, response) => {
+  app.post("/api/auth/logout", async (request, response) => {
     const token = readCookie(request, sessionCookieName);
     if (token) {
       const tokenHash = hashToken(token);
-      const session = database.prepare("SELECT user_id FROM sessions WHERE token_hash = ?")
+      const session = await database.prepare("SELECT user_id FROM sessions WHERE token_hash = ?")
         .get(tokenHash) as { user_id: string } | undefined;
-      database.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
-      if (session) logActivity(database, session.user_id, "account.signed_out", "user", session.user_id);
+      await database.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      if (session) await logActivity(database, session.user_id, "account.signed_out", "user", session.user_id);
     }
     clearSessionCookie(response, secureCookies);
     response.json({ ok: true });
@@ -1059,18 +1076,18 @@ export function createApp({
 
   app.get("/api/auth/me", requireAuth, (_request, response) => response.json({ user: currentUser(response) }));
 
-  app.patch("/api/auth/profile", requireAuth, (request, response) => {
+  app.patch("/api/auth/profile", requireAuth, async (request, response) => {
     const parsed = profileInput.safeParse(request.body);
     if (!parsed.success) throw new ApiError(400, "Provide a valid display name and email address.");
     const user = currentUser(response);
     try {
-      database.prepare("UPDATE users SET email = ?, display_name = ?, updated_at = ? WHERE id = ?")
+      await database.prepare("UPDATE users SET email = ?, display_name = ?, updated_at = ? WHERE id = ?")
         .run(parsed.data.email.toLowerCase(), parsed.data.displayName, new Date().toISOString(), user.id);
     } catch (error) {
       if (isUniqueConstraint(error)) throw new ApiError(409, "That email address is already in use.");
       throw error;
     }
-    logActivity(database, user.id, "account.profile_updated", "user", user.id);
+    await logActivity(database, user.id, "account.profile_updated", "user", user.id);
     response.json({
       user: { ...user, email: parsed.data.email.toLowerCase(), displayName: parsed.data.displayName },
     });
@@ -1080,55 +1097,55 @@ export function createApp({
     const parsed = passwordInput.safeParse(request.body);
     if (!parsed.success) throw new ApiError(400, "The new password must be at least 12 characters.");
     const user = currentUser(response);
-    const row = database.prepare("SELECT password_hash FROM users WHERE id = ?").get(user.id) as { password_hash: string };
+    const row = await database.prepare("SELECT password_hash FROM users WHERE id = ?").get(user.id) as { password_hash: string };
     if (!await verifyPassword(parsed.data.currentPassword, row.password_hash)) {
       throw new ApiError(401, "Current password is incorrect.");
     }
     const passwordHash = await createPasswordHash(parsed.data.newPassword);
     const token = readCookie(request, sessionCookieName);
     const tokenHash = token ? hashToken(token) : "";
-    database.transaction(() => {
-      database.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+    await database.transaction(async () => {
+      await database.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .run(passwordHash, new Date().toISOString(), user.id);
-      database.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(user.id, tokenHash);
-      logActivity(database, user.id, "account.password_changed", "user", user.id);
+      await database.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(user.id, tokenHash);
+      await logActivity(database, user.id, "account.password_changed", "user", user.id);
     })();
     response.json({ ok: true });
   });
 
-  app.get("/api/dashboard", requireAuth, (_request, response) => {
+  app.get("/api/dashboard", requireAuth, async (_request, response) => {
     const user = currentUser(response);
-    const scalar = (sql: string, ...params: unknown[]) => {
-      const result = database.prepare(sql).get(...params) as { count: number };
+    const scalar = async (sql: string, ...params: unknown[]) => {
+      const result = await database.prepare(sql).get(...params) as { count: number };
       return Number(result.count);
     };
-    const recentRows = database.prepare(`${projectQuery()} WHERE p.owner_id = ? AND p.archived_at IS NULL
+    const recentRows = await database.prepare(`${projectQuery()} WHERE p.owner_id = ? AND p.archived_at IS NULL
       GROUP BY p.id ORDER BY p.updated_at DESC LIMIT 5`).all(user.id) as Record<string, unknown>[];
     const metrics: DashboardMetrics = {
-      totalProjects: scalar("SELECT COUNT(*) AS count FROM projects WHERE owner_id = ?", user.id),
-      activeProjects: scalar("SELECT COUNT(*) AS count FROM projects WHERE owner_id = ? AND archived_at IS NULL AND status != 'completed'", user.id),
-      uploadedPhotos: scalar("SELECT COUNT(*) AS count FROM media m JOIN projects p ON p.id = m.project_id WHERE p.owner_id = ?", user.id),
-      processingJobs: scalar(`
+      totalProjects: await scalar("SELECT COUNT(*) AS count FROM projects WHERE owner_id = ?", user.id),
+      activeProjects: await scalar("SELECT COUNT(*) AS count FROM projects WHERE owner_id = ? AND archived_at IS NULL AND status != 'completed'", user.id),
+      uploadedPhotos: await scalar("SELECT COUNT(*) AS count FROM media m JOIN projects p ON p.id = m.project_id WHERE p.owner_id = ?", user.id),
+      processingJobs: await scalar(`
         SELECT COUNT(*) AS count FROM processing_jobs j JOIN projects p ON p.id = j.project_id
         WHERE p.owner_id = ? AND j.status IN ('queued', 'running')
       `, user.id),
-      pendingApprovals: scalar(`
+      pendingApprovals: await scalar(`
         SELECT COUNT(*) AS count FROM asset_reviews r
         WHERE r.owner_id = ? AND r.status IN ('pending', 'changes_requested')
           AND r.version_number = (
             SELECT MAX(latest.version_number) FROM asset_reviews latest WHERE latest.family_id = r.family_id
           )
-      `, user.id) + scalar(`
+      `, user.id) + await scalar(`
         SELECT COUNT(*) AS count FROM approvals a JOIN projects p ON p.id = a.project_id
         WHERE p.owner_id = ? AND a.status = 'pending'
       `, user.id),
-      completedProjects: scalar("SELECT COUNT(*) AS count FROM projects WHERE owner_id = ? AND archived_at IS NULL AND status = 'completed'", user.id),
+      completedProjects: await scalar("SELECT COUNT(*) AS count FROM projects WHERE owner_id = ? AND archived_at IS NULL AND status = 'completed'", user.id),
       recentProjects: recentRows.map(mapProject),
     };
     response.json(metrics);
   });
 
-  app.get("/api/projects", requireAuth, (request, response) => {
+  app.get("/api/projects", requireAuth, async (request, response) => {
     const user = currentUser(response);
     const query = typeof request.query.q === "string" ? request.query.q.trim().slice(0, 120) : "";
     const status = request.query.status;
@@ -1149,47 +1166,47 @@ export function createApp({
       const searchTerm = `%${query}%`;
       params.push(searchTerm, searchTerm, searchTerm);
     }
-    const rows = database.prepare(`${projectQuery()} WHERE ${where.join(" AND ")}
+    const rows = await database.prepare(`${projectQuery()} WHERE ${where.join(" AND ")}
       GROUP BY p.id ORDER BY p.updated_at DESC`).all(...params) as Record<string, unknown>[];
     response.json(rows.map(mapProject));
   });
 
-  app.post("/api/projects", requireAuth, (request, response) => {
+  app.post("/api/projects", requireAuth, async (request, response) => {
     const parsed = projectInput.safeParse(request.body);
     if (!parsed.success) throw new ApiError(400, "Check the project details and try again.");
     const user = currentUser(response);
     const id = randomUUID();
     const now = new Date().toISOString();
     const value = parsed.data;
-    database.prepare(`
+    await database.prepare(`
       INSERT INTO projects (id, owner_id, name, client_name, location, category, status, description, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, user.id, value.name, value.clientName, value.location, value.category, value.status, value.description, now, now);
-    logActivity(database, user.id, "project.created", "project", id);
+    await logActivity(database, user.id, "project.created", "project", id);
     response.status(201).json({
       id, ...value, workflowStatus: "draft", createdAt: now, updatedAt: now,
       archivedAt: null, coverMediaId: null, mediaCount: 0,
     } satisfies Project);
   });
 
-  app.get("/api/projects/:projectId", requireAuth, (request, response) => {
+  app.get("/api/projects/:projectId", requireAuth, async (request, response) => {
     const user = currentUser(response);
-    const row = database.prepare(`${projectQuery()} WHERE p.id = ? AND p.owner_id = ? GROUP BY p.id`)
+    const row = await database.prepare(`${projectQuery()} WHERE p.id = ? AND p.owner_id = ? GROUP BY p.id`)
       .get(routeParam(request, "projectId"), user.id) as Record<string, unknown> | undefined;
     if (!row) throw new ApiError(404, "Project not found.");
     response.json(mapProject(row));
   });
 
-  app.patch("/api/projects/:projectId", requireAuth, (request, response) => {
+  app.patch("/api/projects/:projectId", requireAuth, async (request, response) => {
     const parsed = projectUpdate.safeParse(request.body);
     if (!parsed.success) throw new ApiError(400, "Provide at least one valid project detail to update.");
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    const project = database.prepare("SELECT id FROM projects WHERE id = ? AND owner_id = ?")
+    const project = await database.prepare("SELECT id FROM projects WHERE id = ? AND owner_id = ?")
       .get(projectId, user.id);
     if (!project) throw new ApiError(404, "Project not found.");
     if (parsed.data.coverMediaId) {
-      const cover = database.prepare("SELECT 1 FROM media WHERE id = ? AND project_id = ?")
+      const cover = await database.prepare("SELECT 1 FROM media WHERE id = ? AND project_id = ?")
         .get(parsed.data.coverMediaId, projectId);
       if (!cover) throw new ApiError(400, "The cover photo must belong to this project.");
     }
@@ -1205,25 +1222,25 @@ export function createApp({
     const entries = Object.entries(parsed.data) as [keyof typeof columnNames, unknown][];
     const updates = entries.map(([key]) => `${columnNames[key]} = ?`);
     const values = entries.map(([, value]) => value);
-    database.prepare(`UPDATE projects SET ${updates.join(", ")}, updated_at = ? WHERE id = ? AND owner_id = ?`)
+    await database.prepare(`UPDATE projects SET ${updates.join(", ")}, updated_at = ? WHERE id = ? AND owner_id = ?`)
       .run(...values, new Date().toISOString(), projectId, user.id);
-    logActivity(database, user.id, "project.updated", "project", projectId);
-    const row = database.prepare(`${projectQuery()} WHERE p.id = ? AND p.owner_id = ? GROUP BY p.id`)
+    await logActivity(database, user.id, "project.updated", "project", projectId);
+    const row = await database.prepare(`${projectQuery()} WHERE p.id = ? AND p.owner_id = ? GROUP BY p.id`)
       .get(projectId, user.id) as Record<string, unknown>;
     response.json(mapProject(row));
   });
 
-  app.post("/api/projects/:projectId/archive", requireAuth, (request, response) => {
+  app.post("/api/projects/:projectId/archive", requireAuth, async (request, response) => {
     const parsed = z.object({ archived: z.boolean() }).safeParse(request.body);
     if (!parsed.success) throw new ApiError(400, "Choose whether to archive or restore this project.");
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
     const now = new Date().toISOString();
-    const result = database.prepare(`
+    const result = await database.prepare(`
       UPDATE projects SET archived_at = ?, updated_at = ? WHERE id = ? AND owner_id = ?
     `).run(parsed.data.archived ? now : null, now, projectId, user.id);
     if (result.changes === 0) throw new ApiError(404, "Project not found.");
-    logActivity(database, user.id, parsed.data.archived ? "project.archived" : "project.restored", "project", projectId);
+    await logActivity(database, user.id, parsed.data.archived ? "project.archived" : "project.restored", "project", projectId);
     response.json({ ok: true, archived: parsed.data.archived });
   });
 
@@ -1235,10 +1252,10 @@ export function createApp({
     limits: { fileSize: maxUploadBytes, files: maxImagesPerProject, fields: 0 },
   }).array("files", maxImagesPerProject);
 
-  app.post("/api/projects/:projectId/media", requireAuth, (request, response, next) => {
+  app.post("/api/projects/:projectId/media", requireAuth, async (request, response, next) => {
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    const project = database.prepare("SELECT id FROM projects WHERE id = ? AND owner_id = ? AND archived_at IS NULL")
+    const project = await database.prepare("SELECT id FROM projects WHERE id = ? AND owner_id = ? AND archived_at IS NULL")
       .get(projectId, user.id);
     if (!project) {
       next(new ApiError(404, "Active project not found."));
@@ -1248,7 +1265,7 @@ export function createApp({
       const files = Array.isArray(request.files) ? request.files as Express.Multer.File[] : [];
       if (uploadError) {
         try {
-          await Promise.all(files.map((file) => removeIfPresent(file.path)));
+          await Promise.all(files.map( async(file) => await removeIfPresent(file.path)));
         } catch (cleanupError) {
           next(cleanupError);
           return;
@@ -1268,7 +1285,7 @@ export function createApp({
 
       const storedKeys: string[] = [];
       try {
-        const count = database.prepare("SELECT COUNT(*) AS count FROM media WHERE project_id = ?")
+        const count = await database.prepare("SELECT COUNT(*) AS count FROM media WHERE project_id = ?")
           .get(projectId) as { count: number };
         if (count.count + files.length > maxImagesPerProject) {
           throw new ApiError(413, `A project can contain at most ${maxImagesPerProject} photos.`);
@@ -1292,7 +1309,7 @@ export function createApp({
             throw new ApiError(413, "An image exceeds the supported pixel dimensions.");
           }
           const sha256 = await sha256File(file.path);
-          const duplicateInProject = database.prepare("SELECT 1 FROM media WHERE project_id = ? AND sha256 = ?")
+          const duplicateInProject = await database.prepare("SELECT 1 FROM media WHERE project_id = ? AND sha256 = ?")
             .get(projectId, sha256);
           if (duplicateInProject || seenHashes.has(sha256)) {
             throw new ApiError(409, `${file.originalname} is already in this project.`);
@@ -1318,8 +1335,8 @@ export function createApp({
           storedKeys.push(records[index].storageKey);
         }
 
-        database.transaction(() => {
-          const currentCount = database.prepare("SELECT COUNT(*) AS count FROM media WHERE project_id = ?")
+        await database.transaction(async () => {
+          const currentCount = await database.prepare("SELECT COUNT(*) AS count FROM media WHERE project_id = ?")
             .get(projectId) as { count: number };
           if (currentCount.count + records.length > maxImagesPerProject) {
             throw new ApiError(413, `A project can contain at most ${maxImagesPerProject} photos.`);
@@ -1330,12 +1347,12 @@ export function createApp({
             WHERE NOT EXISTS (SELECT 1 FROM media WHERE project_id = ? AND sha256 = ?)
           `);
           for (const item of records) {
-            const result = insert.run(
+            const result = await insert.run(
               item.id, item.projectId, item.originalName, item.storageKey, item.mimeType,
               item.sizeBytes, item.sha256, item.createdAt, item.width, item.height, item.projectId, item.sha256,
             );
             if (result.changes !== 1) throw new ApiError(409, `${item.originalName} is already in this project.`);
-            createAssetReview(database, {
+            await createAssetReview(database, {
               projectId: item.projectId,
               ownerId: user.id,
               assetType: "photo-original",
@@ -1352,10 +1369,10 @@ export function createApp({
               createdAt: item.createdAt,
             });
           }
-          database.prepare("UPDATE projects SET cover_media_id = COALESCE(cover_media_id, ?), updated_at = ? WHERE id = ?")
+          await database.prepare("UPDATE projects SET cover_media_id = COALESCE(cover_media_id, ?), updated_at = ? WHERE id = ?")
             .run(records[0].id, new Date().toISOString(), projectId);
-          setProjectWorkflowStatus(database, projectId, "uploaded");
-          logActivity(database, user.id, "media.uploaded", "project", projectId, { count: records.length });
+          await setProjectWorkflowStatus(database, projectId, "uploaded");
+          await logActivity(database, user.id, "media.uploaded", "project", projectId, { count: records.length });
         })();
         response.status(201).json(records.map((item) => ({
           id: item.id,
@@ -1372,7 +1389,7 @@ export function createApp({
       } catch (error) {
         try {
           await Promise.all([
-            ...files.map((file) => removeIfPresent(file.path)),
+            ...files.map( async(file) => await removeIfPresent(file.path)),
             ...storedKeys.map((key) => storage.delete(key)),
           ]);
         } catch (cleanupError) {
@@ -1388,13 +1405,13 @@ export function createApp({
     });
   });
 
-  app.get("/api/projects/:projectId/media", requireAuth, (request, response) => {
+  app.get("/api/projects/:projectId/media", requireAuth, async (request, response) => {
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    const exists = database.prepare("SELECT 1 FROM projects WHERE id = ? AND owner_id = ?")
+    const exists = await database.prepare("SELECT 1 FROM projects WHERE id = ? AND owner_id = ?")
       .get(projectId, user.id);
     if (!exists) throw new ApiError(404, "Project not found.");
-    const rows = database.prepare(`
+    const rows = await database.prepare(`
       SELECT m.id, m.project_id AS projectId, m.original_name AS originalName,
         m.mime_type AS mimeType, m.size_bytes AS sizeBytes, m.sha256,
         m.width, m.height, m.created_at AS createdAt,
@@ -1408,9 +1425,9 @@ export function createApp({
     })));
   });
 
-  app.get("/api/media", requireAuth, (_request, response) => {
+  app.get("/api/media", requireAuth, async (_request, response) => {
     const user = currentUser(response);
-    const rows = database.prepare(`
+    const rows = await database.prepare(`
       SELECT m.id, m.project_id AS projectId, m.original_name AS originalName,
         m.mime_type AS mimeType, m.size_bytes AS sizeBytes, m.sha256,
         m.width, m.height, m.created_at AS createdAt, p.name AS projectName
@@ -1423,36 +1440,36 @@ export function createApp({
   app.delete("/api/media/:mediaId", requireAuth, async (request, response) => {
     const user = currentUser(response);
     const mediaId = routeParam(request, "mediaId");
-    const row = database.prepare(`
+    const row = await database.prepare(`
       SELECT m.id, m.storage_key AS storageKey, m.project_id AS projectId
       FROM media m JOIN projects p ON p.id = m.project_id
       WHERE m.id = ? AND p.owner_id = ?
     `).get(mediaId, user.id) as { id: string; storageKey: string; projectId: string } | undefined;
     if (!row) throw new ApiError(404, "Photo not found.");
-    const job = database.prepare("SELECT 1 FROM processing_jobs WHERE media_id = ? LIMIT 1").get(row.id);
+    const job = await database.prepare("SELECT 1 FROM processing_jobs WHERE media_id = ? LIMIT 1").get(row.id);
     if (job) throw new ApiError(409, "This photo is attached to a processing job and can no longer be deleted.");
-    const videoJob = database.prepare("SELECT 1 FROM video_job_photo_sources WHERE media_id = ? LIMIT 1").get(row.id);
+    const videoJob = await database.prepare("SELECT 1 FROM video_job_photo_sources WHERE media_id = ? LIMIT 1").get(row.id);
     if (videoJob) throw new ApiError(409, "This photo is attached to a video job and can no longer be deleted.");
 
     const stagedKey = `${randomUUID()}.deleted`;
     await storage.move(row.storageKey, stagedKey);
     try {
-      database.transaction(() => {
-        if (database.prepare("SELECT 1 FROM processing_jobs WHERE media_id = ? LIMIT 1").get(row.id)) {
+      await database.transaction(async () => {
+        if (await database.prepare("SELECT 1 FROM processing_jobs WHERE media_id = ? LIMIT 1").get(row.id)) {
           throw new ApiError(409, "This photo is attached to a processing job and can no longer be deleted.");
         }
-        if (database.prepare("SELECT 1 FROM video_job_photo_sources WHERE media_id = ? LIMIT 1").get(row.id)) {
+        if (await database.prepare("SELECT 1 FROM video_job_photo_sources WHERE media_id = ? LIMIT 1").get(row.id)) {
           throw new ApiError(409, "This photo is attached to a video job and can no longer be deleted.");
         }
-        database.prepare("DELETE FROM asset_reviews WHERE version_id = ?").run(row.id);
-        database.prepare("DELETE FROM media WHERE id = ?").run(row.id);
-        database.prepare(`
+        await database.prepare("DELETE FROM asset_reviews WHERE version_id = ?").run(row.id);
+        await database.prepare("DELETE FROM media WHERE id = ?").run(row.id);
+        await database.prepare(`
           UPDATE projects
           SET cover_media_id = (SELECT id FROM media WHERE project_id = ? ORDER BY created_at DESC LIMIT 1),
               updated_at = ?
           WHERE id = ?
         `).run(row.projectId, new Date().toISOString(), row.projectId);
-        logActivity(database, user.id, "media.deleted", "media", row.id, { projectId: row.projectId });
+        await logActivity(database, user.id, "media.deleted", "media", row.id, { projectId: row.projectId });
       })();
     } catch (error) {
       await storage.move(stagedKey, row.storageKey);
@@ -1466,10 +1483,10 @@ export function createApp({
     response.json({ ok: true });
   });
 
-  app.get("/api/media/:mediaId/original", requireAuth, (request, response, next) => {
+  app.get("/api/media/:mediaId/original", requireAuth, async (request, response, next) => {
     const user = currentUser(response);
     const mediaId = routeParam(request, "mediaId");
-    const row = database.prepare(`
+    const row = await database.prepare(`
       SELECT m.storage_key AS storageKey, m.mime_type AS mimeType
       FROM media m JOIN projects p ON p.id = m.project_id
       WHERE m.id = ? AND p.owner_id = ?
@@ -1505,7 +1522,27 @@ export function createApp({
     requireAuth,
     currentUser,
     provider: videoProcessor,
+    audioProvider,
   }));
+  if (socialPublishing) {
+    app.use("/api/social", createSocialPublishingRouter({
+      service: socialPublishing,
+      requireAuth,
+      currentUser,
+    }));
+    if (process.env.NODE_ENV === "production") {
+      const runScheduledSocialPosts = () => {
+        void socialPublishing.processDueScheduledPosts().then(({ failed }) => {
+          if (failed > 0) console.error(`Scheduled social publishing had ${failed} failed attempt(s).`);
+        }).catch((error: unknown) => {
+          console.error("Scheduled social publishing worker failed:", error);
+        });
+      };
+      const scheduledSocialPostsTimer = setInterval(runScheduledSocialPosts, 60_000);
+      scheduledSocialPostsTimer.unref();
+      runScheduledSocialPosts();
+    }
+  }
   app.use("/api/workflow", createWorkflowRouter({
     database,
     storage,

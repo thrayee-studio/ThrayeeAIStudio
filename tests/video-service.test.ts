@@ -9,6 +9,7 @@ import { createVideoServiceApp } from "../video-service/app";
 import { buildFfmpegArgs, type VideoRenderer } from "../video-service/ffmpeg";
 import { RunpodWanProvider } from "../video-service/runpod";
 import type { VideoWorkerSubmission } from "../server/video-processing";
+import { adaptSqliteDatabase } from "./sqlite-database-adapter";
 
 const root = mkdtempSync(path.join(tmpdir(), "thrayee-video-worker-test-"));
 const storagePath = path.join(root, "storage");
@@ -23,13 +24,13 @@ after(() => {
 
 test("authenticates worker access, persists jobs, validates MP4 output, and supports failure retry", async () => {
   const invalidTokenDatabase = new Database(":memory:");
-  assert.throws(() => createVideoServiceApp({
-    database: invalidTokenDatabase,
+  await assert.rejects(createVideoServiceApp({
+    database: adaptSqliteDatabase(invalidTokenDatabase),
     storagePath: path.join(root, "invalid-token"),
     token: "",
   }), /token must contain at least 32 characters/i);
-  assert.throws(() => createVideoServiceApp({
-    database: invalidTokenDatabase,
+  await assert.rejects(createVideoServiceApp({
+    database: adaptSqliteDatabase(invalidTokenDatabase),
     storagePath: path.join(root, "blank-token"),
     token: " ".repeat(32),
   }), /token must contain at least 32 characters/i);
@@ -62,7 +63,7 @@ test("authenticates worker access, persists jobs, validates MP4 output, and supp
 test("does not exceed the retry limit when recovering an interrupted worker job", async () => {
   const recoveryDatabase = new Database(path.join(root, "recovery.sqlite"));
   const recoveryStorage = path.join(root, "recovery-storage");
-  createVideoServiceApp({ database: recoveryDatabase, storagePath: recoveryStorage, token });
+  await createVideoServiceApp({ database: adaptSqliteDatabase(recoveryDatabase), storagePath: recoveryStorage, token });
   const submission = renderSubmission("a9169406-e250-4408-8eec-a036a9fa55fd");
   recoveryDatabase.prepare(`
     INSERT INTO video_worker_jobs (
@@ -76,8 +77,8 @@ test("does not exceed the retry limit when recovering an interrupted worker job"
     new Date().toISOString(),
   );
   const recoveryRenderer = new FakeRenderer(recoveryStorage);
-  const recoveredApp = createVideoServiceApp({
-    database: recoveryDatabase,
+  const recoveredApp = await createVideoServiceApp({
+    database: adaptSqliteDatabase(recoveryDatabase),
     storagePath: recoveryStorage,
     token,
     renderer: recoveryRenderer,
@@ -100,6 +101,8 @@ test("builds safe FFmpeg arguments for photo slides, branding, transitions, and 
   submission.input.settings.transition = "fade";
   submission.input.settings.includeBrandLogo = true;
   submission.input.settings.textOverlay = "Courtyard garden";
+  submission.input.settings.subtitleSrt = "1\n00:00:00,000 --> 00:00:01,000\nGarden";
+  submission.input.voiceoverStorageKey = "voiceover.mp3";
   const args = buildFfmpegArgs(
     submission,
     ["C:\\shared\\original-photo.png", "C:\\shared\\approved-photo.png"],
@@ -108,7 +111,9 @@ test("builds safe FFmpeg arguments for photo slides, branding, transitions, and 
     {
       logoPath: "C:\\shared\\official-logo.png",
       musicPath: "C:\\shared\\music.mp3",
+      voiceoverPath: "C:\\shared\\voiceover.mp3",
       textPath: "C:\\temp\\caption.txt",
+      subtitlePath: "C:\\temp\\captions.srt",
       fontPath: "C:\\fonts\\DejaVuSans.ttf",
     },
   );
@@ -119,8 +124,44 @@ test("builds safe FFmpeg arguments for photo slides, branding, transitions, and 
   assert.match(filterGraph, /scale=1080:1920/);
   assert.match(filterGraph, /xfade=transition=fade/);
   assert.match(filterGraph, /drawtext=/);
+  assert.match(filterGraph, /subtitles=filename=/);
   assert.match(filterGraph, /overlay=/);
   assert.match(filterGraph, /\[3:a\]/);
+  assert.match(filterGraph, /\[4:a\]/);
+  assert.match(filterGraph, /amix=inputs=2/);
+  assert.ok(args.includes("[aout]"));
+});
+
+test("mixes source audio, music, voice-over, subtitles, and loudness processing in one render graph", () => {
+  const submission = renderSubmission("d37b4c32-5bc5-4952-9c52-7e754006524b");
+  assert.equal(submission.type, "render");
+  if (submission.type !== "render") throw new Error("Expected render submission.");
+  submission.input.clips = [
+    { storageKey: "clip-one.mp4", sourceType: "video", startSeconds: 0, endSeconds: 3 },
+    { storageKey: "clip-two.mp4", sourceType: "video", startSeconds: 0, endSeconds: 4 },
+  ];
+  submission.input.settings.transition = "fade";
+  submission.input.settings.cleanAudio = true;
+  submission.input.settings.normalizeAudio = true;
+  submission.input.settings.subtitleSrt = "1\n00:00:00,000 --> 00:00:01,000\nNarration";
+  const args = buildFfmpegArgs(
+    submission,
+    ["C:\\shared\\clip-one.mp4", "C:\\shared\\clip-two.mp4"],
+    "C:\\shared\\render.mp4",
+    [3, 4],
+    {
+      musicPath: "C:\\shared\\music.mp3",
+      voiceoverPath: "C:\\shared\\voiceover.mp3",
+      subtitlePath: "C:\\temp\\captions.srt",
+      sourceHasAudio: [true, true],
+      fontPath: "C:\\fonts\\DejaVuSans.ttf",
+    },
+  );
+  const filterGraph = args[args.indexOf("-filter_complex") + 1];
+  assert.match(filterGraph, /\[0:a\].*highpass=f=80,lowpass=f=12000/s);
+  assert.match(filterGraph, /acrossfade=d=1/);
+  assert.match(filterGraph, /amix=inputs=3/);
+  assert.match(filterGraph, /loudnorm=I=-16:TP=-1\.5:LRA=11/);
   assert.ok(args.includes("[aout]"));
 });
 
@@ -165,6 +206,7 @@ function renderSubmission(id: string): Extract<VideoWorkerSubmission, { type: "r
         endSeconds: 3,
       }],
       musicStorageKey: null,
+      voiceoverStorageKey: null,
       logoStorageKey: null,
       settings: {
         preset: "instagram-reels",
@@ -174,6 +216,12 @@ function renderSubmission(id: string): Extract<VideoWorkerSubmission, { type: "r
         contrast: 1,
         saturation: 1,
         musicVolume: 0.6,
+        voiceoverVolume: 1,
+        includeSourceAudio: true,
+        sourceAudioVolume: 1,
+        cleanAudio: false,
+        normalizeAudio: false,
+        subtitleSrt: "",
         textOverlay: "",
         textPosition: "bottom",
         includeBrandLogo: false,
@@ -193,7 +241,7 @@ interface WorkerStatusResponse {
 }
 
 async function waitForStatus(
-  service: ReturnType<typeof createVideoServiceApp>,
+  service: Awaited<ReturnType<typeof createVideoServiceApp>>,
   id: string,
   expected: string,
 ): Promise<WorkerStatusResponse> {
@@ -228,4 +276,4 @@ class FakeRenderer implements VideoRenderer {
 }
 
 const renderer = new FakeRenderer(storagePath);
-const app = createVideoServiceApp({ database, storagePath, token, renderer, retryLimit: 1 });
+const app = await createVideoServiceApp({ database: adaptSqliteDatabase(database), storagePath, token, renderer, retryLimit: 1 });

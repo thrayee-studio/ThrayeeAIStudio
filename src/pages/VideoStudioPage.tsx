@@ -22,6 +22,8 @@ import {
 import { api } from "../api";
 import "./VideoStudioPage.css";
 import type {
+  AudioStudioCapabilities,
+  AudioTranscriptionRecord,
   CreativeImage,
   Project,
   VideoAsset,
@@ -33,10 +35,12 @@ import type {
   VideoRenderSettings,
   VideoStudioCapabilities,
 } from "../../server/types";
+import type { TtsVoiceId } from "../../server/audio-ai";
 
 type VideoTab = "edit" | "image-to-video";
 type TimelineEntry = VideoClipEdit;
 const maxTimelineEntries = 8;
+const ttsVoices = ["alloy", "ash", "ballad", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer"] as const;
 
 const presets: Array<{ value: VideoPreset; label: string; ratio: string }> = [
   { value: "instagram-reels", label: "Instagram Reels", ratio: "9:16" },
@@ -55,6 +59,13 @@ const defaultRenderSettings: VideoRenderSettings = {
   saturation: 1,
   musicAssetId: null,
   musicVolume: 0.6,
+  voiceoverAssetId: null,
+  voiceoverVolume: 1,
+  includeSourceAudio: true,
+  sourceAudioVolume: 1,
+  cleanAudio: false,
+  normalizeAudio: false,
+  subtitleSrt: "",
   textOverlay: "",
   textPosition: "bottom",
   includeBrandLogo: false,
@@ -68,6 +79,13 @@ export default function VideoStudioPage() {
   const [images, setImages] = useState<CreativeImage[]>([]);
   const [jobs, setJobs] = useState<VideoJob[]>([]);
   const [capabilities, setCapabilities] = useState<VideoStudioCapabilities | null>(null);
+  const [audioCapabilities, setAudioCapabilities] = useState<AudioStudioCapabilities | null>(null);
+  const [transcriptions, setTranscriptions] = useState<AudioTranscriptionRecord[]>([]);
+  const [transcriptionAssetId, setTranscriptionAssetId] = useState("");
+  const [voiceText, setVoiceText] = useState("");
+  const [voiceStyle, setVoiceStyle] = useState("");
+  const [voice, setVoice] = useState<TtsVoiceId>("alloy");
+  const [voiceSpeed, setVoiceSpeed] = useState(1);
   const [brandLogoAvailable, setBrandLogoAvailable] = useState(false);
   const [tab, setTab] = useState<VideoTab>("edit");
   const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
@@ -88,11 +106,17 @@ export default function VideoStudioPage() {
 
   useEffect(() => {
     let active = true;
-    void Promise.all([api.listProjects(), api.getVideoCapabilities(), api.getBrandSettings()]).then(([projectRows, status, brand]) => {
+    void Promise.all([
+      api.listProjects(),
+      api.getVideoCapabilities(),
+      api.getBrandSettings(),
+      api.getAudioStudioCapabilities(),
+    ]).then(([projectRows, status, brand, audioStatus]) => {
       if (!active) return;
       setProjects(projectRows);
       setProjectId(projectRows[0]?.id ?? "");
       setCapabilities(status);
+      setAudioCapabilities(audioStatus);
       setBrandLogoAvailable(Boolean(brand.logoUrl));
     }).catch((reason: unknown) => {
       if (active) {
@@ -123,10 +147,18 @@ export default function VideoStudioPage() {
     setJobs([]);
     setImages([]);
     setGenerationSelection("");
-    void Promise.all([api.listVideoAssets(projectId), api.listVideoJobs(projectId)]).then(([assetRows, jobRows]) => {
+    void Promise.all([
+      api.listVideoAssets(projectId),
+      api.listVideoJobs(projectId),
+      api.listVideoTranscriptions(projectId),
+    ]).then(([assetRows, jobRows, transcriptionRows]) => {
       if (!active) return;
       setAssets(assetRows);
       setJobs(jobRows);
+      setTranscriptions(transcriptionRows);
+      setTranscriptionAssetId((current) => current && assetRows.some((asset) => asset.id === current)
+        ? current
+        : assetRows.find((asset) => asset.kind !== "clip" && ["audio/mpeg", "audio/mp4", "audio/wav", "audio/webm"].includes(asset.mimeType))?.id ?? "");
     }).catch((reason: unknown) => {
       if (active) setError(reason instanceof Error ? reason.message : "Unable to load project video assets.");
     });
@@ -167,6 +199,9 @@ export default function VideoStudioPage() {
   const projectAssets = useMemo(() => assets.filter((asset) => asset.projectId === projectId), [assets, projectId]);
   const videoAssets = useMemo(() => projectAssets.filter((asset) => asset.kind === "clip"), [projectAssets]);
   const musicAssets = useMemo(() => projectAssets.filter((asset) => asset.kind === "music"), [projectAssets]);
+  const voiceoverAssets = useMemo(() => projectAssets.filter((asset) => asset.kind === "voiceover"), [projectAssets]);
+  const transcribableAssets = useMemo(() => projectAssets.filter((asset) =>
+    asset.kind !== "clip" && ["audio/mpeg", "audio/mp4", "audio/wav", "audio/webm"].includes(asset.mimeType)), [projectAssets]);
   const selectedImage = images.find((image) => `${image.sourceType}:${image.id}` === generationSelection);
   const currentProject = projects.find((project) => project.id === projectId);
   const timelineReady = timeline.length > 0 && timeline.every((clip) => {
@@ -255,6 +290,62 @@ export default function VideoStudioPage() {
       setError(reason instanceof Error ? reason.message : "Background music upload failed.");
     } finally {
       setUploadProgress(null);
+    }
+  };
+  const uploadVoiceover = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !projectId) return;
+    setUploadProgress(0);
+    setError("");
+    try {
+      const uploaded = await api.uploadVideoVoiceover(projectId, file, setUploadProgress);
+      setAssets((current) => [...uploaded, ...current]);
+      setRenderSettings((current) => ({ ...current, voiceoverAssetId: uploaded[0]?.id ?? null }));
+      setTranscriptionAssetId(uploaded[0]?.id ?? "");
+      setMessage("Voice-over stored as a separate original file.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Voice-over upload failed.");
+    } finally {
+      setUploadProgress(null);
+    }
+  };
+  const generateVoiceover = async () => {
+    if (!projectId || !voiceText.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const asset = await api.generateVideoVoiceover(projectId, {
+        text: voiceText,
+        voice,
+        speed: voiceSpeed,
+        style: voiceStyle,
+      });
+      setAssets((current) => [asset, ...current.filter((item) => item.id !== asset.id)]);
+      setRenderSettings((current) => ({ ...current, voiceoverAssetId: asset.id }));
+      setTranscriptionAssetId(asset.id);
+      setMessage("Generated voice-over added to the project. Preview it before rendering.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Voice-over generation failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const transcribeAudio = async () => {
+    if (!projectId || !transcriptionAssetId) return;
+    setBusy(true);
+    setError("");
+    try {
+      const transcription = await api.transcribeVideoAudio(projectId, { assetId: transcriptionAssetId });
+      setTranscriptions((current) => [transcription, ...current.filter((item) => item.id !== transcription.id)]);
+      setRenderSettings((current) => ({ ...current, subtitleSrt: transcription.subtitlesSrt }));
+      setMessage(transcription.subtitlesSrt
+        ? "Transcript and timed subtitles are ready. Edit the subtitle track before rendering."
+        : "Transcript is ready. This audio did not return timed subtitle cues.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Audio transcription failed.");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -410,6 +501,49 @@ export default function VideoStudioPage() {
                   </div>}
                 </section>
 
+                <section className="video-card">
+                  <div className="video-card-heading"><div><span>AUDIO · ACCESSIBILITY</span><strong>Voice-over and subtitles</strong></div><span>{voiceoverAssets.length} voice-overs</span></div>
+                  {audioCapabilities && <p className="video-help">{audioCapabilities.message}</p>}
+                  <div className="video-upload-actions">
+                    <label className="button button-secondary"><Upload size={14} />Upload voice-over<input type="file" accept=".mp3,.m4a,.aac,.wav,.ogg,.flac,.webm,audio/mpeg,audio/mp4,audio/aac,audio/wav,audio/ogg,audio/flac,audio/webm" onChange={(event) => void uploadVoiceover(event)} disabled={uploadProgress !== null} /></label>
+                    {uploadProgress !== null && <span className="video-upload-progress" role="status">{uploadProgress}% uploaded</span>}
+                  </div>
+                  {voiceoverAssets.length > 0 && <div className="video-music-select">
+                    <label>Voice-over track
+                      <select value={renderSettings.voiceoverAssetId ?? ""} onChange={(event) => setRenderSettings((current) => ({ ...current, voiceoverAssetId: event.target.value || null }))}>
+                        <option value="">No voice-over</option>
+                        {voiceoverAssets.map((asset) => <option key={asset.id} value={asset.id}>{asset.originalName}</option>)}
+                      </select>
+                    </label>
+                    {renderSettings.voiceoverAssetId && <audio controls preload="metadata" src={voiceoverAssets.find((asset) => asset.id === renderSettings.voiceoverAssetId)?.fileUrl} />}
+                  </div>}
+                  <div className="video-settings-fields">
+                    <label>Voice-over script<textarea rows={3} maxLength={4000} value={voiceText} onChange={(event) => setVoiceText(event.target.value)} placeholder="Write the narration for this project" /></label>
+                    <label>AI voice<select value={voice} onChange={(event) => setVoice(event.target.value as TtsVoiceId)}>{ttsVoices.map((voiceId) => <option key={voiceId} value={voiceId}>{voiceId}</option>)}</select></label>
+                    <RangeSetting label="Speech speed" min={0.75} max={1.25} step={0.05} value={voiceSpeed} onChange={setVoiceSpeed} />
+                    <label>Delivery notes<input maxLength={500} value={voiceStyle} onChange={(event) => setVoiceStyle(event.target.value)} placeholder="Warm, clear, and conversational" /></label>
+                    <button type="button" className="button button-secondary" onClick={() => void generateVoiceover()} disabled={!audioCapabilities?.speechConfigured || !voiceText.trim() || busy}>
+                      {busy ? <LoaderCircle className="spin" size={14} /> : <Sparkles size={14} />}Generate voice-over
+                    </button>
+                    {!audioCapabilities?.speechConfigured && <small className="video-disabled-help">Set OPENAI_API_KEY on the server to enable generated narration and transcription.</small>}
+                  </div>
+                  <div className="video-settings-fields">
+                    <label>Transcribe audio<select value={transcriptionAssetId} onChange={(event) => setTranscriptionAssetId(event.target.value)}>
+                      <option value="">Choose an audio track</option>
+                      {transcribableAssets.map((asset) => <option key={asset.id} value={asset.id}>{asset.originalName}</option>)}
+                    </select></label>
+                    <button type="button" className="button button-secondary" onClick={() => void transcribeAudio()} disabled={!audioCapabilities?.transcriptionConfigured || !transcriptionAssetId || busy}>
+                      {busy ? <LoaderCircle className="spin" size={14} /> : <Music2 size={14} />}Transcribe and time subtitles
+                    </button>
+                  </div>
+                  {transcriptions.length > 0 && <div className="video-transcription-list">
+                    {transcriptions.map((item) => <button key={item.id} type="button" className="button button-quiet" onClick={() => setRenderSettings((current) => ({ ...current, subtitleSrt: item.subtitlesSrt }))}>
+                      Use subtitles from {projectAssets.find((asset) => asset.id === item.sourceAssetId)?.originalName ?? "audio"} · {new Date(item.createdAt).toLocaleDateString()}
+                    </button>)}
+                  </div>}
+                  <label className="video-subtitle-editor">Editable SRT subtitle track<textarea rows={8} maxLength={24000} spellCheck={false} value={renderSettings.subtitleSrt} onChange={(event) => setRenderSettings((current) => ({ ...current, subtitleSrt: event.target.value }))} placeholder={"1\n00:00:00,000 --> 00:00:02,500\nYour subtitle text"} /></label>
+                </section>
+
                 <section className="video-card video-timeline-card">
                   <div className="video-card-heading"><div><span>EDIT SEQUENCE</span><strong>Timeline</strong></div><span>{timeline.length} segments</span></div>
                   {timeline.length ? <div className="video-timeline">
@@ -483,6 +617,11 @@ export default function VideoStudioPage() {
                     <RangeSetting label="Contrast" min={0.5} max={1.5} step={0.05} value={renderSettings.contrast} onChange={(contrast) => setRenderSettings((current) => ({ ...current, contrast }))} />
                     <RangeSetting label="Saturation" min={0.5} max={1.5} step={0.05} value={renderSettings.saturation} onChange={(saturation) => setRenderSettings((current) => ({ ...current, saturation }))} />
                     {renderSettings.musicAssetId && <RangeSetting label="Music volume" min={0} max={1} step={0.05} value={renderSettings.musicVolume} onChange={(musicVolume) => setRenderSettings((current) => ({ ...current, musicVolume }))} />}
+                    {renderSettings.voiceoverAssetId && <RangeSetting label="Voice-over volume" min={0} max={1} step={0.05} value={renderSettings.voiceoverVolume} onChange={(voiceoverVolume) => setRenderSettings((current) => ({ ...current, voiceoverVolume }))} />}
+                    <label className="video-check"><input type="checkbox" checked={renderSettings.includeSourceAudio} onChange={(event) => setRenderSettings((current) => ({ ...current, includeSourceAudio: event.target.checked }))} /> Include source clip audio</label>
+                    {renderSettings.includeSourceAudio && <RangeSetting label="Source audio volume" min={0} max={1} step={0.05} value={renderSettings.sourceAudioVolume} onChange={(sourceAudioVolume) => setRenderSettings((current) => ({ ...current, sourceAudioVolume }))} />}
+                    <label className="video-check"><input type="checkbox" checked={renderSettings.cleanAudio} onChange={(event) => setRenderSettings((current) => ({ ...current, cleanAudio: event.target.checked }))} /> Reduce low/high background noise</label>
+                    <label className="video-check"><input type="checkbox" checked={renderSettings.normalizeAudio} onChange={(event) => setRenderSettings((current) => ({ ...current, normalizeAudio: event.target.checked }))} /> Normalize final loudness</label>
                     <label>Text overlay<input value={renderSettings.textOverlay} maxLength={180} onChange={(event) => setRenderSettings((current) => ({ ...current, textOverlay: event.target.value }))} placeholder="A considered outdoor living space" /></label>
                     <label>Text placement<select value={renderSettings.textPosition} onChange={(event) => setRenderSettings((current) => ({ ...current, textPosition: event.target.value as VideoRenderSettings["textPosition"] }))}><option value="top">Top</option><option value="center">Center</option><option value="bottom">Bottom</option></select></label>
                     <label className="video-check"><input type="checkbox" checked={renderSettings.includeBrandLogo} disabled={!brandLogoAvailable} onChange={(event) => setRenderSettings((current) => ({ ...current, includeBrandLogo: event.target.checked }))} /> Add uploaded Thrayee logo</label>

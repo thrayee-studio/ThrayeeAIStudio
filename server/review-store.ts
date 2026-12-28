@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type Database from "better-sqlite3";
+import type { DatabaseClient } from "./database-client.js";
 import type { AssetReviewType } from "./types.js";
 
 export interface NewAssetReview {
@@ -19,14 +19,14 @@ export interface NewAssetReview {
   createdAt?: string;
 }
 
-export function createAssetReview(database: Database.Database, input: NewAssetReview): string {
-  const version = database.prepare(`
+export async function createAssetReview(database: DatabaseClient, input: NewAssetReview): Promise<string> {
+  const version = await database.prepare(`
     SELECT COALESCE(MAX(version_number), 0) + 1 AS nextVersion
     FROM asset_reviews WHERE family_id = ?
   `).get(input.familyId) as { nextVersion: number };
   const id = randomUUID();
   const now = input.createdAt ?? new Date().toISOString();
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO asset_reviews (
       id, project_id, owner_id, asset_type, asset_id, version_id, family_id,
       version_number, storage_key, filename, mime_type, size_bytes, width, height,
@@ -41,19 +41,19 @@ export function createAssetReview(database: Database.Database, input: NewAssetRe
   return id;
 }
 
-export function setProjectWorkflowStatus(
-  database: Database.Database,
+export async function setProjectWorkflowStatus(
+  database: DatabaseClient,
   projectId: string,
   status: "draft" | "uploaded" | "processing" | "ready-for-review" | "changes-requested" | "approved" | "exported",
-): void {
-  database.prepare(`
+): Promise<void> {
+  await database.prepare(`
     UPDATE projects SET workflow_status = ?, updated_at = ?
     WHERE id = ? AND workflow_status != 'published'
   `).run(status, new Date().toISOString(), projectId);
 }
 
-export function currentAssetReview(database: Database.Database, reviewId: string): boolean {
-  const row = database.prepare(`
+export async function currentAssetReview(database: DatabaseClient, reviewId: string): Promise<boolean> {
+  const row = await database.prepare(`
     SELECT 1 FROM asset_reviews current
     WHERE current.id = ? AND current.version_number = (
       SELECT MAX(latest.version_number) FROM asset_reviews latest
@@ -63,11 +63,11 @@ export function currentAssetReview(database: Database.Database, reviewId: string
   return Boolean(row);
 }
 
-export function projectReviewWorkflowStatus(
-  database: Database.Database,
+export async function projectReviewWorkflowStatus(
+  database: DatabaseClient,
   projectId: string,
-): "ready-for-review" | "changes-requested" | "approved" {
-  const counts = database.prepare(`
+): Promise<"ready-for-review" | "changes-requested" | "approved"> {
+  const counts = await database.prepare(`
     SELECT
       SUM(CASE WHEN r.status = 'rejected' THEN 1 ELSE 0 END) AS rejected,
       SUM(CASE WHEN r.status IN ('pending', 'changes_requested') THEN 1 ELSE 0 END) AS pending

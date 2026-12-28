@@ -23,27 +23,25 @@ function readNonNegativeInteger(name: string, fallback: number): number {
   return value;
 }
 
-async function createSqliteRuntime(options: {
-  databasePath: string | undefined;
+async function createMysqlRuntime(options: {
   isProduction: boolean;
   storagePath: string;
   maxUploadBytes: number;
   maxVideoUploadBytes: number;
   setupToken: string | undefined;
 }) {
-  const { databasePath, isProduction, storagePath, maxUploadBytes, maxVideoUploadBytes, setupToken } = options;
-  if (!databasePath) throw new Error("DATABASE_PATH is required when DATABASE_MODE=sqlite.");
+  const { isProduction, storagePath, maxUploadBytes, maxVideoUploadBytes, setupToken } = options;
   if (isProduction && !process.env.STORAGE_PATH) {
-    throw new Error("Production SQLite mode requires an explicit persistent STORAGE_PATH.");
+    throw new Error("Production MySQL mode requires an explicit persistent STORAGE_PATH.");
   }
-  const [{ createDatabase }, { createApp }] = await Promise.all([
-    import("./db.js"),
+  const [{ createMysqlDatabase }, { createApp }] = await Promise.all([
+    import("./mysql-db.js"),
     import("./app.js"),
   ]);
-  const instance = createDatabase(databasePath);
-  const users = instance.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
+  const instance = await createMysqlDatabase();
+  const users = await instance.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
   if (isProduction && users.count === 0 && !setupToken) {
-    instance.close();
+    await instance.close();
     throw new Error("SETUP_TOKEN is required in production until the first administrator is created.");
   }
   const app = createApp({
@@ -54,7 +52,7 @@ async function createSqliteRuntime(options: {
     setupToken,
   });
   app.get("/api/runtime-status", (_request, response) => {
-    response.json({ databaseMode: "sqlite", persistentData: true });
+    response.json({ databaseMode: "mysql", persistentData: true });
   });
   return { instance, app };
 }
@@ -64,19 +62,18 @@ async function startServer(): Promise<void> {
   const maxUploadBytes = readInteger("MAX_UPLOAD_BYTES", 25 * 1024 * 1024);
   const maxVideoUploadBytes = readInteger("MAX_VIDEO_UPLOAD_BYTES", 250 * 1024 * 1024);
   const isProduction = process.env.NODE_ENV === "production";
-  const databaseMode = process.env.DATABASE_MODE?.trim().toLowerCase() || "disabled";
-  if (databaseMode !== "disabled" && databaseMode !== "sqlite") {
-    throw new Error("DATABASE_MODE must be 'disabled' or 'sqlite'.");
+  const databaseMode = process.env.DATABASE_MODE?.trim().toLowerCase()
+    || (process.env.DATABASE_URL?.trim() ? "mysql" : "disabled");
+  if (databaseMode !== "disabled" && databaseMode !== "mysql") {
+    throw new Error("DATABASE_MODE must be 'disabled' or 'mysql'.");
   }
-  const databasePath = process.env.DATABASE_PATH?.trim();
   const storagePath = process.env.STORAGE_PATH ?? "./storage";
   const setupToken = process.env.SETUP_TOKEN?.trim() || undefined;
   if (setupToken && setupToken.length < 32) {
     throw new Error("SETUP_TOKEN must contain at least 32 characters when configured.");
   }
-  const database = databaseMode === "sqlite"
-    ? await createSqliteRuntime({
-      databasePath,
+  const database = databaseMode === "mysql"
+    ? await createMysqlRuntime({
       isProduction,
       storagePath,
       maxUploadBytes,
@@ -111,7 +108,10 @@ async function startServer(): Promise<void> {
 
   const shutdown = () => {
     server.close((error) => {
-      database?.instance.close();
+      void database?.instance.close().catch((closeError: unknown) => {
+        console.error("MySQL shutdown failed:", closeError);
+        process.exitCode = 1;
+      });
       if (error) {
         console.error("Server shutdown failed:", error);
         process.exitCode = 1;

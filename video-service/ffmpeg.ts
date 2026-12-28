@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -6,6 +7,7 @@ import path from "node:path";
 import type { Readable } from "node:stream";
 import { fileTypeFromFile } from "file-type";
 import type { VideoPreset } from "../server/types.js";
+import { parseSubRip } from "../server/subtitles.js";
 import type { VideoWorkerSubmission } from "../server/video-processing.js";
 
 type RenderSubmission = Extract<VideoWorkerSubmission, { type: "render" }>;
@@ -46,12 +48,16 @@ export class FfmpegRenderer implements VideoRenderer {
     const outputPath = resolveStorageKey(root, job.outputKey);
     const inputPaths = job.input.clips.map((clip) => resolveStorageKey(root, clip.storageKey));
     const musicPath = job.input.musicStorageKey ? resolveStorageKey(root, job.input.musicStorageKey) : undefined;
+    const voiceoverPath = job.input.voiceoverStorageKey ? resolveStorageKey(root, job.input.voiceoverStorageKey) : undefined;
     const logoPath = job.input.logoStorageKey ? resolveStorageKey(root, job.input.logoStorageKey) : undefined;
+    const temporarySuffix = randomUUID();
     const durations: number[] = [];
+    const sourceHasAudio: boolean[] = [];
     for (let index = 0; index < inputPaths.length; index += 1) {
       const clip = job.input.clips[index];
       if (clip.sourceType === "video") {
         const metadata = await readVideoMetadata(this.ffprobePath, inputPaths[index]);
+        sourceHasAudio.push(metadata.hasAudio);
         if (clip.endSeconds > metadata.duration + 0.05) throw new Error(`Clip ${index + 1} trim point exceeds the source duration.`);
         if (metadata.duration > 60 * 60 || metadata.width > 8192 || metadata.height > 8192
           || metadata.width * metadata.height > 33_177_600) {
@@ -62,6 +68,7 @@ export class FfmpegRenderer implements VideoRenderer {
         if (!detected || !["image/jpeg", "image/png", "image/webp"].includes(detected.mime)) {
           throw new Error(`Photo slide ${index + 1} is not a verified JPEG, PNG, or WebP image.`);
         }
+        sourceHasAudio.push(false);
         if (clip.startSeconds !== 0) throw new Error("Photo slides must start at zero seconds.");
       }
       const selectedDuration = clip.endSeconds - clip.startSeconds;
@@ -71,13 +78,27 @@ export class FfmpegRenderer implements VideoRenderer {
       durations.push(selectedDuration);
     }
     if (musicPath) await access(musicPath, constants.R_OK);
+    if (voiceoverPath) await access(voiceoverPath, constants.R_OK);
     if (logoPath) await access(logoPath, constants.R_OK);
     const textPath = job.input.settings.textOverlay
-      ? path.join(os.tmpdir(), `thrayee-video-${job.id}.txt`)
+      ? path.join(os.tmpdir(), `thrayee-video-${job.id}-${temporarySuffix}.txt`)
       : undefined;
-    if (textPath) await writeFile(textPath, job.input.settings.textOverlay, { flag: "wx" });
+    const parsedSubtitles = parseSubRip(job.input.settings.subtitleSrt);
+    const subtitlePath = parsedSubtitles.normalized
+      ? path.join(os.tmpdir(), `thrayee-video-${job.id}-${temporarySuffix}.srt`)
+      : undefined;
     try {
-      const args = buildFfmpegArgs(job, inputPaths, outputPath, durations, { musicPath, logoPath, textPath, fontPath: this.fontPath });
+      if (textPath) await writeFile(textPath, job.input.settings.textOverlay, { flag: "wx" });
+      if (subtitlePath) await writeFile(subtitlePath, parsedSubtitles.normalized, { flag: "wx" });
+      const args = buildFfmpegArgs(job, inputPaths, outputPath, durations, {
+        musicPath,
+        voiceoverPath,
+        logoPath,
+        textPath,
+        subtitlePath,
+        sourceHasAudio,
+        fontPath: this.fontPath,
+      });
       await runFfmpeg(this.ffmpegPath, args, durations, job.input.settings.transition, progress);
       const outputStat = await stat(outputPath);
       if (!outputStat.isFile() || outputStat.size === 0) throw new Error("FFmpeg completed without a video output.");
@@ -87,6 +108,7 @@ export class FfmpegRenderer implements VideoRenderer {
       throw error;
     } finally {
       if (textPath) await unlink(textPath).catch(() => undefined);
+      if (subtitlePath) await unlink(subtitlePath).catch(() => undefined);
     }
   }
 }
@@ -96,7 +118,15 @@ export function buildFfmpegArgs(
   clipPaths: string[],
   outputPath: string,
   durations: number[],
-  extras: { musicPath?: string; logoPath?: string; textPath?: string; fontPath: string },
+  extras: {
+    musicPath?: string;
+    voiceoverPath?: string;
+    logoPath?: string;
+    textPath?: string;
+    subtitlePath?: string;
+    sourceHasAudio?: boolean[];
+    fontPath: string;
+  },
 ): string[] {
   if (clipPaths.length !== job.input.clips.length || durations.length !== clipPaths.length || clipPaths.length === 0) {
     throw new Error("A render needs matching non-empty clips and trim durations.");
@@ -143,6 +173,15 @@ export function buildFfmpegArgs(
     );
     nextLabel = outputLabel;
   }
+  if (extras.subtitlePath) {
+    const outputLabel = "captioned";
+    filters.push(
+      `[${nextLabel}]subtitles=filename='${escapeFilterValue(extras.subtitlePath)}':`
+      + "force_style='FontName=DejaVu Sans,FontSize=24,Outline=2,Shadow=1,Alignment=2,MarginV=40'"
+      + `[${outputLabel}]`,
+    );
+    nextLabel = outputLabel;
+  }
   let inputCount = clipPaths.length;
   if (extras.logoPath) {
     const logoInput = inputCount;
@@ -169,19 +208,81 @@ export function buildFfmpegArgs(
     }
   });
   if (extras.logoPath) args.push("-loop", "1", "-framerate", "30", "-i", extras.logoPath);
+  const musicInput = extras.musicPath ? inputCount++ : undefined;
   if (extras.musicPath) args.push("-stream_loop", "-1", "-i", extras.musicPath);
-  args.push(
-    "-filter_complex", filters.join(";"),
-    "-map", `[${nextLabel}]`,
-  );
-  if (extras.musicPath) {
-    const audioInput = inputCount;
-    filters.push(`[${audioInput}:a]atrim=duration=${outputDuration.toFixed(3)},asetpts=PTS-STARTPTS,volume=${job.input.settings.musicVolume.toFixed(2)}[aout]`);
-    args[args.indexOf("-filter_complex") + 1] = filters.join(";");
-    args.push("-map", "[aout]", "-c:a", "aac", "-b:a", "192k");
-  } else {
-    args.push("-an");
+  const voiceoverInput = extras.voiceoverPath ? inputCount++ : undefined;
+  if (extras.voiceoverPath) args.push("-i", extras.voiceoverPath);
+
+  const audioLabels: string[] = [];
+  const hasSourceAudio = job.input.clips.some((clip, index) =>
+    clip.sourceType === "video" && extras.sourceHasAudio?.[index]);
+  if (job.input.settings.includeSourceAudio && hasSourceAudio) {
+    for (let index = 0; index < clipPaths.length; index += 1) {
+      const label = `source${index}`;
+      const duration = durations[index].toFixed(3);
+      if (job.input.clips[index].sourceType === "video" && extras.sourceHasAudio?.[index]) {
+        const noiseFilters = job.input.settings.cleanAudio ? ",highpass=f=80,lowpass=f=12000" : "";
+        filters.push(
+          `[${index}:a]atrim=duration=${duration},asetpts=PTS-STARTPTS,`
+          + `volume=${job.input.settings.sourceAudioVolume.toFixed(2)}${noiseFilters},`
+          + `aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[${label}]`,
+        );
+      } else {
+        filters.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${duration},asetpts=PTS-STARTPTS[${label}]`);
+      }
+      audioLabels.push(label);
+    }
   }
+  let sourceLabel: string | undefined;
+  if (audioLabels.length === 1) {
+    sourceLabel = audioLabels[0];
+  } else if (audioLabels.length > 1) {
+    let currentAudio = audioLabels[0];
+    for (let index = 1; index < audioLabels.length; index += 1) {
+      const outputLabel = `sourcejoin${index}`;
+      const filter = fade
+        ? `acrossfade=d=1:c1=tri:c2=tri`
+        : "concat=n=2:v=0:a=1";
+      filters.push(`[${currentAudio}][${audioLabels[index]}]${filter}[${outputLabel}]`);
+      currentAudio = outputLabel;
+    }
+    sourceLabel = currentAudio;
+  }
+  const mixLabels: string[] = [];
+  if (sourceLabel) mixLabels.push(sourceLabel);
+  if (musicInput !== undefined) {
+    filters.push(
+      `[${musicInput}:a]atrim=duration=${outputDuration.toFixed(3)},asetpts=PTS-STARTPTS,`
+      + `volume=${job.input.settings.musicVolume.toFixed(2)},aresample=48000,`
+      + `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[music]`,
+    );
+    mixLabels.push("music");
+  }
+  if (voiceoverInput !== undefined) {
+    filters.push(
+      `[${voiceoverInput}:a]atrim=duration=${outputDuration.toFixed(3)},asetpts=PTS-STARTPTS,`
+      + `volume=${job.input.settings.voiceoverVolume.toFixed(2)},apad=whole_dur=${outputDuration.toFixed(3)},`
+      + `aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[voiceover]`,
+    );
+    mixLabels.push("voiceover");
+  }
+  if (mixLabels.length) {
+    if (mixLabels.length === 1) {
+      filters.push(`[${mixLabels[0]}]anull[mixed]`);
+    } else {
+      filters.push(
+        `${mixLabels.map((label) => `[${label}]`).join("")}`
+        + `amix=inputs=${mixLabels.length}:duration=longest:dropout_transition=2:normalize=0[mixed]`,
+      );
+    }
+    filters.push(
+      `[mixed]atrim=duration=${outputDuration.toFixed(3)},asetpts=PTS-STARTPTS`
+      + `${job.input.settings.normalizeAudio ? ",loudnorm=I=-16:TP=-1.5:LRA=11" : ""},alimiter=limit=0.95[aout]`,
+    );
+  }
+  args.push("-filter_complex", filters.join(";"), "-map", `[${nextLabel}]`);
+  if (mixLabels.length) args.push("-map", "[aout]", "-c:a", "aac", "-b:a", "192k");
+  else args.push("-an");
   args.push(
     "-t", outputDuration.toFixed(3),
     "-c:v", "libx264",
@@ -195,7 +296,7 @@ export function buildFfmpegArgs(
   return args;
 }
 
-async function readVideoMetadata(ffprobePath: string, filePath: string): Promise<{ duration: number; width: number; height: number }> {
+async function readVideoMetadata(ffprobePath: string, filePath: string): Promise<{ duration: number; width: number; height: number; hasAudio: boolean }> {
   const { stdout } = await runProcess(ffprobePath, [
     "-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration", "-of", "json", filePath,
   ]);
@@ -211,7 +312,7 @@ async function readVideoMetadata(ffprobePath: string, filePath: string): Promise
     || !Number.isSafeInteger(height) || height <= 0) {
     throw new Error("A source clip has no readable duration or video dimensions.");
   }
-  return { duration, width, height };
+  return { duration, width, height, hasAudio: metadata.streams?.some((stream) => stream.codec_type === "audio") ?? false };
 }
 
 async function runVersionCheck(binary: string): Promise<boolean> {

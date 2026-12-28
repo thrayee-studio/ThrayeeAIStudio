@@ -11,6 +11,7 @@ import {
   LogOut,
   PanelsTopLeft,
   Settings,
+  Share2,
   Sparkles,
   UserRound,
 } from "lucide-react";
@@ -23,6 +24,7 @@ export type StudioSection =
   | "ai-photo"
   | "creative"
   | "video"
+  | "social"
   | "approvals"
   | "media"
   | "settings";
@@ -33,6 +35,7 @@ const navigation: Array<{ id: StudioSection; label: string; icon: typeof PanelsT
   { id: "ai-photo", label: "AI Photo Studio", icon: Sparkles },
   { id: "creative", label: "Creative Studio", icon: Image },
   { id: "video", label: "Video Studio", icon: Clapperboard },
+  { id: "social", label: "Social Publishing", icon: Share2 },
   { id: "approvals", label: "Approval Center", icon: Check },
   { id: "media", label: "Media Library", icon: Image },
 ];
@@ -44,6 +47,7 @@ const titles: Record<StudioSection, string> = {
   "ai-photo": "AI Photo Studio",
   creative: "Creative Studio",
   video: "Video Studio",
+  social: "Social Publishing",
   approvals: "Approval Center",
   media: "Media Library",
   settings: "Settings",

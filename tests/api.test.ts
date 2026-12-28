@@ -8,13 +8,15 @@ import Database from "better-sqlite3";
 import request from "supertest";
 import { createApp } from "../server/app";
 import { createDatabase } from "../server/db";
+import { adaptSqliteDatabase } from "./sqlite-database-adapter";
 
 const root = mkdtempSync(path.join(tmpdir(), "thrayee-studio-test-"));
 const storagePath = path.join(root, "originals");
 const database: Database.Database = createDatabase(path.join(root, "studio.sqlite"));
+const appDatabase = adaptSqliteDatabase(database);
 const setupToken = "phase-one-test-secret-with-at-least-32-characters";
 const app = createApp({
-  database,
+  database: appDatabase,
   storagePath,
   maxUploadBytes: 1024 * 1024,
   setupToken,
@@ -61,10 +63,10 @@ after(() => {
 
 test("migrates schema versions and protects unauthenticated project routes", async () => {
   assert.deepEqual(database.prepare("SELECT version FROM schema_migrations ORDER BY version").all(), [
-    { version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 },
+    { version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 },
   ]);
   const secondConnection = createDatabase(path.join(root, "studio.sqlite"));
-  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 6);
+  assert.equal((secondConnection.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 8);
   secondConnection.close();
   const unauthorized = await request(app).get("/api/projects");
   assert.equal(unauthorized.status, 401);
@@ -73,6 +75,16 @@ test("migrates schema versions and protects unauthenticated project routes", asy
   assert.deepEqual(health.body, { status: "ok" });
   assert.equal(health.headers["access-control-allow-origin"], undefined);
   assert.equal((await request(app).get("/api/auth/setup/status")).body.setupRequired, false);
+  assert.equal((await request(app).get("/api/social/status")).status, 401);
+  const socialStatus = await client.get("/api/social/status").expect(200);
+  assert.equal(socialStatus.body.length, 2);
+  assert.equal(socialStatus.body.every((provider: { configured: boolean }) => !provider.configured), true);
+  await client.get("/api/social/status").set("Sec-Fetch-Site", "cross-site").expect(403);
+  await client.get("/api/social/oauth/instagram/callback")
+    .query({ state: "provider-state", code: "authorization-code" })
+    .set("Sec-Fetch-Site", "cross-site")
+    .set("Origin", "https://www.instagram.com")
+    .expect(503);
 
   const wrongPassword = await request(app).post("/api/auth/login").send({
     email: "shruthi@thrayeestudio.in",

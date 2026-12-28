@@ -1,0 +1,54 @@
+.social-page { padding-bottom: 28px; }
+.social-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; margin: 14px 0; }
+.social-metric { display: grid; gap: 5px; padding: 11px 13px; border: 1px solid #e8e9e2; border-radius: 6px; background: #fff; }
+.social-metric span { color: #92968c; font-size: 8px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; }
+.social-metric strong { color: #4a6349; font-family: Manrope, sans-serif; font-size: 20px; font-weight: 700; }
+.social-safety-pill { display: inline-flex; align-items: center; gap: 7px; padding: 8px 11px; border: 1px solid #e1e9de; border-radius: 20px; background: #f6f9f4; color: #5e725a; font-size: 9px; white-space: nowrap; }
+.social-card { min-width: 0; padding: 16px; border: 1px solid #e8e9e2; border-radius: 7px; background: #fff; }
+.social-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 13px; color: #7f857a; }
+.social-card-heading > div { display: grid; gap: 4px; }
+.social-card-heading > div > span { color: #999e91; font-size: 8px; font-weight: 700; letter-spacing: 1px; }
+.social-card-heading strong { color: #424a3e; font-family: Manrope, sans-serif; font-size: 13px; }
+.social-provider-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.social-provider { display: grid; align-content: start; gap: 10px; padding: 12px; border: 1px solid #eeefe9; border-radius: 5px; background: #fcfcfa; }
+.social-provider > div:first-child { display: grid; gap: 5px; }
+.social-provider > div:first-child strong { color: #50584b; font-size: 11px; text-transform: capitalize; }
+.social-provider > div:first-child span, .social-disabled-help { color: #989b91; font-size: 9px; line-height: 1.5; }
+.social-account { display: flex; align-items: center; justify-content: space-between; padding-top: 7px; border-top: 1px solid #eceee7; color: #626b5c; font-size: 9px; }
+.social-account .button { min-height: 27px; padding: 0 7px; }
+.social-disabled-help { display: block; }
+.social-layout { display: grid; grid-template-columns: minmax(260px, .75fr) minmax(0, 1.25fr); align-items: start; gap: 13px; margin-top: 13px; }
+.social-form { display: grid; gap: 11px; }
+.social-form label { display: grid; gap: 5px; color: #767d71; font-size: 9px; font-weight: 600; }
+.social-form input, .social-form select, .social-form textarea { width: 100%; min-height: 35px; padding: 8px 10px; border: 1px solid #e5e7df; border-radius: 5px; background: #fff; color: #485044; font-size: 10px; }
+.social-form textarea { resize: vertical; line-height: 1.55; }
+.social-form-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.social-form > small { color: #989b91; font-size: 8px; line-height: 1.5; }
+.social-post-list { display: grid; gap: 8px; }
+.social-post { display: grid; gap: 8px; padding: 11px; border: 1px solid #eceee7; border-radius: 5px; background: #fdfdfb; }
+.social-post-meta { display: flex; justify-content: space-between; gap: 10px; color: #71796b; font-size: 8px; text-transform: capitalize; }
+.social-post-meta span { color: #989b91; text-align: right; }
+.social-post > p { margin: 0; color: #4b5348; font-size: 10px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.social-post > a, .social-job-status > a { display: flex; align-items: center; gap: 5px; overflow-wrap: anywhere; color: #557357; font-size: 8px; text-decoration: none; }
+.social-post-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.social-post-actions .button, .social-job-status .button { min-height: 28px; padding: 0 8px; font-size: 8px; }
+.social-post-actions > span { color: #858b7e; font-size: 8px; }
+.social-job-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px; padding-top: 8px; border-top: 1px solid #eceee7; color: #8b8f85; font-size: 8px; overflow-wrap: anywhere; }
+.social-job-status.is-failed { color: #9a5c50; }
+.social-job-status.is-published { color: #58765b; }
+.social-empty { display: grid; min-height: 130px; justify-items: center; align-content: center; gap: 8px; color: #828d7b; text-align: center; }
+.social-empty span { max-width: 260px; color: #999d92; font-size: 9px; line-height: 1.5; }
+.social-admin-metrics { margin-bottom: 13px; }
+.social-admin-metrics p { margin: 0 0 8px; color: #989b91; font-size: 9px; line-height: 1.5; }
+.social-admin-statuses { display: flex; flex-wrap: wrap; gap: 7px; }
+.social-admin-statuses span { padding: 6px 8px; border-radius: 4px; background: #f3f5ef; color: #788073; font-size: 8px; text-transform: capitalize; }
+.social-admin-statuses strong { color: #506b50; }
+@media (max-width: 880px) {
+  .social-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  .social-provider-grid { grid-template-columns: 1fr; }
+  .social-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .social-post-meta { flex-direction: column; }
+  .social-post-meta span { text-align: left; }
+}

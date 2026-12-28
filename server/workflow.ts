@@ -1,10 +1,10 @@
 import { ZipArchive } from "archiver";
 import express, { type NextFunction, type Request, type RequestHandler, type Response } from "express";
-import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { AuthUser, AssetReviewItem, ProjectActivity, WorkflowFailure } from "./types.js";
 import type { StorageAdapter } from "./storage.js";
+import type { DatabaseClient } from "./database-client.js";
 import { logActivity } from "./activity.js";
 import {
   currentAssetReview,
@@ -13,7 +13,7 @@ import {
 } from "./review-store.js";
 
 interface WorkflowOptions {
-  database: Database.Database;
+  database: DatabaseClient;
   storage: StorageAdapter;
   requireAuth: RequestHandler;
   currentUser: (response: Response) => AuthUser;
@@ -51,16 +51,16 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
   const router = express.Router();
   router.use(requireAuth);
 
-  const ownerReview = (id: string, ownerId: string): Record<string, unknown> => {
-    const row = database.prepare(`${reviewSelect} WHERE r.id = ? AND r.owner_id = ?`)
+  const ownerReview = async (id: string, ownerId: string): Promise<Record<string, unknown>> => {
+    const row = await database.prepare(`${reviewSelect} WHERE r.id = ? AND r.owner_id = ?`)
       .get(id, ownerId) as Record<string, unknown> | undefined;
     if (!row) throw new WorkflowError(404, "Reviewable asset not found.");
     return row;
   };
 
-  const mapReview = (row: Record<string, unknown>): AssetReviewItem => {
+  const mapReview = async (row: Record<string, unknown>): Promise<AssetReviewItem> => {
     const reviewId = String(row.id);
-    const comments = database.prepare(`
+    const comments = await database.prepare(`
       SELECT c.id, c.body, c.created_at AS createdAt, COALESCE(u.display_name, 'Studio user') AS actorName
       FROM review_comments c LEFT JOIN users u ON u.id = c.actor_user_id
       WHERE c.review_id = ? ORDER BY c.created_at, c.id
@@ -95,13 +95,13 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
     };
   };
 
-  router.get("/approvals", (_request, response) => {
+  router.get("/approvals", async (_request, response) => {
     const user = currentUser(response);
-    const rows = database.prepare(`${reviewSelect}
+    const rows = await database.prepare(`${reviewSelect}
       WHERE r.owner_id = ? ORDER BY
         CASE r.status WHEN 'pending' THEN 0 WHEN 'changes_requested' THEN 1 WHEN 'approved' THEN 2 ELSE 3 END,
         r.created_at DESC LIMIT 500`).all(user.id) as Array<Record<string, unknown>>;
-    const counts = database.prepare(`
+    const counts = await database.prepare(`
       SELECT
         SUM(CASE WHEN status = 'pending' AND is_current = 1 THEN 1 ELSE 0 END) AS pending,
         SUM(CASE WHEN status = 'approved' AND is_current = 1 THEN 1 ELSE 0 END) AS approved,
@@ -126,7 +126,7 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
       rejected: number | null;
       changesRequested: number | null;
     };
-    const failures = database.prepare(`
+    const failures = await database.prepare(`
       SELECT j.id, j.project_id AS projectId, p.name AS projectName, 'photo' AS assetType,
         COALESCE(j.error_message, 'Photo processing failed.') AS errorMessage, j.updated_at AS createdAt
       FROM processing_jobs j JOIN projects p ON p.id = j.project_id
@@ -139,7 +139,7 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
       ORDER BY createdAt DESC LIMIT 100
     `).all(user.id, user.id) as WorkflowFailure[];
     response.json({
-      items: rows.map(mapReview),
+      items: await Promise.all(rows.map(mapReview)),
       counts: {
         pending: Number(counts.pending ?? 0),
         approved: Number(counts.approved ?? 0),
@@ -151,35 +151,35 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
     });
   });
 
-  router.get("/reviews/:reviewId/history", (request, response) => {
+  router.get("/reviews/:reviewId/history", async (request, response) => {
     const user = currentUser(response);
-    const selected = ownerReview(routeParam(request, "reviewId"), user.id);
-    const rows = database.prepare(`${reviewSelect}
+    const selected = await ownerReview(routeParam(request, "reviewId"), user.id);
+    const rows = await database.prepare(`${reviewSelect}
       WHERE r.owner_id = ? AND r.family_id = ? ORDER BY r.version_number DESC`)
       .all(user.id, selected.familyId) as Array<Record<string, unknown>>;
-    response.json(rows.map(mapReview));
+    response.json(await Promise.all(rows.map(mapReview)));
   });
 
-  router.post("/reviews/:reviewId/comments", (request, response) => {
+  router.post("/reviews/:reviewId/comments", async (request, response) => {
     const user = currentUser(response);
-    const review = ownerReview(routeParam(request, "reviewId"), user.id);
+    const review = await ownerReview(routeParam(request, "reviewId"), user.id);
     const parsed = z.object({ body: z.string().trim().min(1).max(2000) }).strict().safeParse(request.body);
     if (!parsed.success) throw new WorkflowError(400, "A comment between 1 and 2000 characters is required.");
     const id = randomUUID();
     const now = new Date().toISOString();
-    database.prepare(`
+    await database.prepare(`
       INSERT INTO review_comments (id, review_id, actor_user_id, body, created_at) VALUES (?, ?, ?, ?, ?)
     `).run(id, review.id, user.id, parsed.data.body, now);
-    logActivity(database, user.id, "asset-review.comment_added", "asset-review", String(review.id), {
+    await logActivity(database, user.id, "asset-review.comment_added", "asset-review", String(review.id), {
       projectId: String(review.projectId),
       versionId: String(review.versionId),
     });
     response.status(201).json({ id, body: parsed.data.body, actorName: user.displayName, createdAt: now });
   });
 
-  router.patch("/reviews/:reviewId", (request, response) => {
+  router.patch("/reviews/:reviewId", async (request, response) => {
     const user = currentUser(response);
-    const review = ownerReview(routeParam(request, "reviewId"), user.id);
+    const review = await ownerReview(routeParam(request, "reviewId"), user.id);
     const parsed = z.object({
       status: z.enum(["approved", "rejected", "changes_requested"]),
       comment: z.string().trim().max(2000).optional(),
@@ -187,54 +187,54 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
     if (!parsed.success || (parsed.data.status === "changes_requested" && !parsed.data.comment)) {
       throw new WorkflowError(400, "Requesting changes requires a review comment.");
     }
-    if (!currentAssetReview(database, String(review.id)) || Number(review.isCurrent) !== 1) {
+    if (!await currentAssetReview(database, String(review.id)) || Number(review.isCurrent) !== 1) {
       throw new WorkflowError(409, "Only the current asset version can receive an approval decision.");
     }
     const now = new Date().toISOString();
-    database.transaction(() => {
-      database.prepare(`
+    await database.transaction(async () => {
+      await database.prepare(`
         UPDATE asset_reviews SET status = ?, reviewed_at = ?, reviewed_by = ?, updated_at = ? WHERE id = ?
       `).run(parsed.data.status, now, user.id, now, review.id);
       if (parsed.data.comment) {
-        database.prepare(`
+        await database.prepare(`
           INSERT INTO review_comments (id, review_id, actor_user_id, body, created_at) VALUES (?, ?, ?, ?, ?)
         `).run(randomUUID(), review.id, user.id, parsed.data.comment, now);
-        logActivity(database, user.id, "asset-review.comment_added", "asset-review", String(review.id), {
+        await logActivity(database, user.id, "asset-review.comment_added", "asset-review", String(review.id), {
           projectId: String(review.projectId),
           versionId: String(review.versionId),
           decisionStatus: parsed.data.status,
         });
       }
       if (review.assetType === "photo-processed") {
-        database.prepare(`
+        await database.prepare(`
           UPDATE processing_jobs SET approval_status = ?, approved_at = ?, updated_at = ? WHERE id = ?
         `).run(parsed.data.status === "changes_requested" ? "pending" : parsed.data.status, now, now, review.versionId);
       } else if (review.assetType === "video") {
-        database.prepare(`
+        await database.prepare(`
           UPDATE video_jobs SET review_status = ?, updated_at = ? WHERE id = ?
         `).run(parsed.data.status === "changes_requested" ? "pending" : parsed.data.status, now, review.versionId);
       }
-      logActivity(database, user.id, `asset-review.${parsed.data.status}`, "asset-review", String(review.id), {
+      await logActivity(database, user.id, `asset-review.${parsed.data.status}`, "asset-review", String(review.id), {
         projectId: String(review.projectId),
         assetType: String(review.assetType),
         versionId: String(review.versionId),
       });
       if (parsed.data.status !== "approved") {
-        setProjectWorkflowStatus(database, String(review.projectId), "changes-requested");
+        await setProjectWorkflowStatus(database, String(review.projectId), "changes-requested");
       } else {
-        setProjectWorkflowStatus(
+        await setProjectWorkflowStatus(
           database,
           String(review.projectId),
-          projectReviewWorkflowStatus(database, String(review.projectId)),
+          await projectReviewWorkflowStatus(database, String(review.projectId)),
         );
       }
     })();
-    response.json(mapReview(ownerReview(String(review.id), user.id)));
+    response.json(await mapReview(await ownerReview(String(review.id), user.id)));
   });
 
-  router.get("/reviews/:reviewId/preview", (request, response, next) => {
+  router.get("/reviews/:reviewId/preview",  async(request, response, next) => {
     const user = currentUser(response);
-    const review = ownerReview(routeParam(request, "reviewId"), user.id);
+    const review = await ownerReview(routeParam(request, "reviewId"), user.id);
     if (!review.storageKey) {
       next(new WorkflowError(404, "This review version has no downloadable file."));
       return;
@@ -250,11 +250,11 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
     stream.pipe(response);
   });
 
-  router.get("/reviews/:reviewId/download", (request, response, next) => {
+  router.get("/reviews/:reviewId/download", async (request, response, next) => {
     const user = currentUser(response);
-    const review = ownerReview(routeParam(request, "reviewId"), user.id);
+    const review = await ownerReview(routeParam(request, "reviewId"), user.id);
     if (review.status !== "approved" || Number(review.isCurrent) !== 1
-      || !currentAssetReview(database, String(review.id))) {
+      || !await currentAssetReview(database, String(review.id))) {
       next(new WorkflowError(409, "Only currently approved asset versions can be downloaded."));
       return;
     }
@@ -268,9 +268,9 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "private, no-store",
     });
-    response.once("finish", () => {
-      setProjectWorkflowStatus(database, String(review.projectId), "exported");
-      logActivity(database, user.id, "asset.exported", "asset-review", String(review.id), {
+    response.once("finish", async () => {
+      await setProjectWorkflowStatus(database, String(review.projectId), "exported");
+      await logActivity(database, user.id, "asset.exported", "asset-review", String(review.id), {
         projectId: String(review.projectId),
         assetType: String(review.assetType),
         versionId: String(review.versionId),
@@ -281,19 +281,19 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
     stream.pipe(response);
   });
 
-  router.get("/projects/:projectId/activity", (request, response) => {
+  router.get("/projects/:projectId/activity", async (request, response) => {
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    const project = database.prepare("SELECT 1 FROM projects WHERE id = ? AND owner_id = ?")
+    const project = await database.prepare("SELECT 1 FROM projects WHERE id = ? AND owner_id = ?")
       .get(projectId, user.id);
     if (!project) throw new WorkflowError(404, "Project not found.");
-    const rows = database.prepare(`
+    const rows = await database.prepare(`
       SELECT a.id, a.event_type AS eventType, a.target_type AS targetType,
         a.target_id AS targetId, a.details_json AS detailsJson, a.created_at AS createdAt,
         COALESCE(u.display_name, 'Studio user') AS actorName
       FROM activity_logs a LEFT JOIN users u ON u.id = a.actor_user_id
       WHERE (a.target_type = 'project' AND a.target_id = ?)
-        OR (json_extract(a.details_json, '$.projectId') = ?)
+        OR (JSON_UNQUOTE(JSON_EXTRACT(a.details_json, '$.projectId')) = ?)
       ORDER BY a.created_at DESC LIMIT 100
     `).all(projectId, projectId) as Array<Record<string, unknown>>;
     response.json(rows.map((row): ProjectActivity => ({
@@ -307,30 +307,30 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
     })));
   });
 
-  router.get("/projects/:projectId/package", (request, response) => {
-    exportPackage(request, response, undefined, false);
+  router.get("/projects/:projectId/package", async (request, response) => {
+    await exportPackage(request, response, undefined, false);
   });
-  router.post("/projects/:projectId/package", (request, response) => {
+  router.post("/projects/:projectId/package", async (request, response) => {
     const parsed = z.object({
       reviewIds: z.array(z.string().uuid()).min(1).max(500).optional(),
     }).strict().safeParse(request.body);
     if (!parsed.success) throw new WorkflowError(400, "Select one or more review assets to export.");
-    exportPackage(request, response, parsed.data.reviewIds, true);
+    await exportPackage(request, response, parsed.data.reviewIds, true);
   });
 
-  function exportPackage(
+  async function exportPackage(
     request: Request,
     response: Response,
     selectedIds: string[] | undefined,
     recordExport: boolean,
-  ): void {
+  ): Promise<void> {
     const user = currentUser(response);
     const projectId = routeParam(request, "projectId");
-    const project = database.prepare(`
+    const project = await database.prepare(`
       SELECT id, name FROM projects WHERE id = ? AND owner_id = ?
     `).get(projectId, user.id) as { id: string; name: string } | undefined;
     if (!project) throw new WorkflowError(404, "Project not found.");
-    const rows = database.prepare(`${reviewSelect}
+    const rows = await database.prepare(`${reviewSelect}
       WHERE r.project_id = ? AND r.owner_id = ? AND r.status = 'approved'
         AND r.storage_key IS NOT NULL AND isCurrent = 1
       ORDER BY r.asset_type, r.created_at, r.version_number`)
@@ -343,7 +343,7 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
     }
     if (!selected.length) throw new WorkflowError(409, "There are no current approved assets to export.");
 
-    const brand = database.prepare(`
+    const brand = await database.prepare(`
       SELECT logo_storage_key AS storageKey, logo_mime_type AS mimeType
       FROM brand_settings WHERE owner_id = ?
     `).get(user.id) as { storageKey: string | null; mimeType: string | null } | undefined;
@@ -445,9 +445,9 @@ export function createWorkflowRouter({ database, storage, requireAuth, currentUs
     };
     archive.append(JSON.stringify(metadata, null, 2), { name: "export-metadata.json" });
     if (recordExport) {
-      response.once("finish", () => {
-        setProjectWorkflowStatus(database, project.id, "exported");
-        logActivity(database, user.id, "marketing-package.exported", "project", project.id, {
+      response.once("finish", async () => {
+        await setProjectWorkflowStatus(database, project.id, "exported");
+        await logActivity(database, user.id, "marketing-package.exported", "project", project.id, {
           selectedAssetCount: selected.length,
           reviewIds: selected.map((row) => String(row.id)),
         });

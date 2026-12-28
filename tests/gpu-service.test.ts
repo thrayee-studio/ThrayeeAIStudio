@@ -8,6 +8,7 @@ import type { Application } from "express";
 import request from "supertest";
 import type { GpuPipelineInput, GpuPipelineOutput, RunpodProvider } from "../gpu-service/runpod";
 import { createGpuServiceApp } from "../gpu-service/app";
+import { adaptSqliteDatabase } from "./sqlite-database-adapter";
 
 const root = mkdtempSync(path.join(tmpdir(), "thrayee-gpu-test-"));
 const token = "gpu-service-test-secret-with-at-least-32-characters";
@@ -39,8 +40,8 @@ const provider: RunpodProvider = {
 
 const database = new Database(path.join(root, "queue.sqlite"));
 database.pragma("foreign_keys = ON");
-const app = createGpuServiceApp({
-  database,
+const app = await createGpuServiceApp({
+  database: adaptSqliteDatabase(database),
   storagePath: path.join(root, "artifacts"),
   token,
   provider,
@@ -64,13 +65,13 @@ async function waitForStatus(jobId: string, expected: string): Promise<Record<st
 
 test("requires service authentication and submits work only when requested", async () => {
   const invalidTokenDatabase = new Database(":memory:");
-  assert.throws(() => createGpuServiceApp({
-    database: invalidTokenDatabase,
+  await assert.rejects(createGpuServiceApp({
+    database: adaptSqliteDatabase(invalidTokenDatabase),
     storagePath: path.join(root, "invalid-token"),
     token: "",
   }), /token must contain at least 32 characters/i);
-  assert.throws(() => createGpuServiceApp({
-    database: invalidTokenDatabase,
+  await assert.rejects(createGpuServiceApp({
+    database: adaptSqliteDatabase(invalidTokenDatabase),
     storagePath: path.join(root, "blank-token"),
     token: " ".repeat(32),
   }), /token must contain at least 32 characters/i);
@@ -167,8 +168,8 @@ test("counts failed provider submissions against the retry limit", async () => {
       throw new Error("A status check should not run after submission failure.");
     },
   };
-  const retryApp = createGpuServiceApp({
-    database: retryDatabase,
+  const retryApp = await createGpuServiceApp({
+    database: adaptSqliteDatabase(retryDatabase),
     storagePath: path.join(root, "submit-failure-artifacts"),
     token,
     provider: failingProvider,
@@ -198,7 +199,7 @@ test("counts failed provider submissions against the retry limit", async () => {
 test("recovers a persisted remote GPU job without resubmitting it", async () => {
   const recoveryDatabase = new Database(path.join(root, "recovery.sqlite"));
   const recoveryStorage = path.join(root, "recovery-artifacts");
-  createGpuServiceApp({ database: recoveryDatabase, storagePath: recoveryStorage, token });
+  await createGpuServiceApp({ database: adaptSqliteDatabase(recoveryDatabase), storagePath: recoveryStorage, token });
   const id = "df9e8657-8fa9-4303-9ea1-72117a9d160d";
   const inputKey = `${id}_source.png`;
   writeFileSync(path.join(recoveryStorage, inputKey), png);
@@ -236,8 +237,8 @@ test("recovers a persisted remote GPU job without resubmitting it", async () => 
       };
     },
   };
-  const recoveredApp = createGpuServiceApp({
-    database: recoveryDatabase,
+  const recoveredApp = await createGpuServiceApp({
+    database: adaptSqliteDatabase(recoveryDatabase),
     storagePath: recoveryStorage,
     token,
     provider: recoveryProvider,
@@ -253,8 +254,8 @@ test("recovers a persisted remote GPU job without resubmitting it", async () => 
 
 test("reports a missing RunPod configuration as a failed job rather than success", async () => {
   const noProviderDatabase = new Database(path.join(root, "unconfigured.sqlite"));
-  const noProviderApp = createGpuServiceApp({
-    database: noProviderDatabase,
+  const noProviderApp = await createGpuServiceApp({
+    database: adaptSqliteDatabase(noProviderDatabase),
     storagePath: path.join(root, "unconfigured-artifacts"),
     token,
   });

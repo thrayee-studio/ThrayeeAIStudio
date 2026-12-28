@@ -14,7 +14,9 @@ import type {
   VideoWorkerStatus,
   VideoWorkerSubmission,
 } from "../server/video-processing";
+import type { AudioAiProvider } from "../server/audio-ai";
 import type { VideoStudioCapabilities } from "../server/types";
+import { adaptSqliteDatabase } from "./sqlite-database-adapter";
 
 class FakeVideoProvider implements VideoProcessingProvider {
   readonly submissions: VideoWorkerSubmission[] = [];
@@ -59,12 +61,15 @@ class FakeVideoProvider implements VideoProcessingProvider {
 const root = mkdtempSync(path.join(tmpdir(), "thrayee-video-test-"));
 const storagePath = path.join(root, "storage");
 const database: Database.Database = createDatabase(path.join(root, "studio.sqlite"));
+const appDatabase = adaptSqliteDatabase(database);
 const setupToken = "phase-four-test-secret-with-at-least-32-characters";
 const mp4 = Buffer.from([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 2, 0, 105, 115, 111, 109, 105, 115, 111, 50]);
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=", "base64");
+const mp3 = Buffer.from("fffb9064".repeat(12), "hex");
+const generatedMp3 = Buffer.from("fff39064".repeat(12), "hex");
 const provider = new FakeVideoProvider();
 const app = createApp({
-  database,
+  database: appDatabase,
   storagePath,
   maxUploadBytes: 1024 * 1024,
   maxVideoUploadBytes: 1024 * 1024,
@@ -140,12 +145,16 @@ test("validates project-scoped timelines, submits render jobs, polls results, an
   assert.equal(invalid.status, 400);
 
   const created = await client.post(`/api/video/projects/${projectId}/jobs/render`)
-    .send(renderSettings([{ assetId: clipId, sourceType: "video", startSeconds: 0, endSeconds: 3 }]))
+    .send({
+      ...renderSettings([{ assetId: clipId, sourceType: "video", startSeconds: 0, endSeconds: 3 }]),
+      subtitleSrt: "1\n00:00:00,000 --> 00:00:01,000\nGarden",
+    })
     .expect(202);
   assert.equal(created.body.status, "queued");
   const submission = provider.submissions.at(-1);
   assert.ok(submission && submission.type === "render");
   assert.equal(submission.input.clips[0].storageKey, readdirStorageKey(database, clipId));
+  assert.match(submission.input.settings.subtitleSrt, /Garden/);
   provider.setStatus(created.body.id, {
     id: created.body.id,
     status: "completed",
@@ -219,7 +228,7 @@ test("queues generation only for an explicitly selected original and reports una
   assert.equal((await client.delete(`/api/media/${photo.body[0].id}`)).status, 409);
 
   const withoutWorker = createApp({
-    database,
+    database: appDatabase,
     storagePath,
     maxUploadBytes: 1024 * 1024,
     setupToken,
@@ -234,6 +243,96 @@ test("queues generation only for an explicitly selected original and reports una
   const status = await noWorkerClient.get("/api/video/status").expect(200);
   assert.equal(status.body.renderConfigured, false);
   assert.equal(status.body.generationConfigured, false);
+});
+
+test("supports project-owned voice-over upload, speech generation, and editable transcription subtitles", async () => {
+  const unavailable = await client.get("/api/video/audio/status").expect(200);
+  assert.equal(unavailable.body.speechConfigured, false);
+  await client.post(`/api/video/projects/${projectId}/voiceovers/generate`).send({
+    text: "Welcome to the garden.",
+    voice: "alloy",
+    speed: 1,
+  }).expect(503);
+
+  const audioProvider: AudioAiProvider = {
+    transcriptionModel: "test-transcription",
+    speechModel: "test-speech",
+    async generateSpeech() { return generatedMp3; },
+    async transcribe(input) {
+      assert.deepEqual(input.bytes, generatedMp3);
+      return {
+        text: "Welcome to the garden.",
+        language: "en",
+        segments: [{ start: 0, end: 2, text: "Welcome to the garden." }],
+      };
+    },
+  };
+  const audioApp = createApp({
+    database: appDatabase,
+    storagePath,
+    maxUploadBytes: 1024 * 1024,
+    maxVideoUploadBytes: 1024 * 1024,
+    setupToken,
+    secureCookies: false,
+    videoProcessor: provider,
+    audioProvider,
+  });
+  const audioClient = request.agent(audioApp);
+  await audioClient.post("/api/auth/login").send({
+    email: "video-test@thrayeestudio.in",
+    password: "GardenStudioPassword!2026",
+  }).expect(200);
+
+  const uploaded = await audioClient.post(`/api/video/projects/${projectId}/voiceovers/upload`)
+    .attach("file", mp3, { filename: "narration.mp3", contentType: "audio/mpeg" })
+    .expect(201);
+  assert.equal(uploaded.body[0].kind, "voiceover");
+  assert.deepEqual(readFileSync(path.join(storagePath, readdirStorageKey(database, uploaded.body[0].id))), mp3);
+
+  const generated = await audioClient.post(`/api/video/projects/${projectId}/voiceovers/generate`).send({
+    text: "Welcome to the garden.",
+    voice: "alloy",
+    speed: 1,
+    style: "",
+  }).expect(201);
+  assert.equal(generated.body.kind, "voiceover");
+
+  const transcription = await audioClient.post(`/api/video/projects/${projectId}/transcriptions`)
+    .send({ assetId: generated.body.id })
+    .expect(201);
+  assert.equal(transcription.body.text, "Welcome to the garden.");
+  assert.match(transcription.body.subtitlesSrt, /00:00:00,000 --> 00:00:02,000/);
+  assert.equal((await audioClient.get(`/api/video/projects/${projectId}/transcriptions`).expect(200)).body.length, 1);
+  const renderSettingsWithVoiceover = renderSettings([{
+    assetId: clipId,
+    sourceType: "video",
+    startSeconds: 0,
+    endSeconds: 3,
+  }]);
+  renderSettingsWithVoiceover.voiceoverAssetId = generated.body.id;
+  renderSettingsWithVoiceover.subtitleSrt = transcription.body.subtitlesSrt;
+  await audioClient.post(`/api/video/projects/${projectId}/jobs/render`)
+    .send(renderSettingsWithVoiceover).expect(202);
+  const renderSubmission = provider.submissions.at(-1);
+  assert.ok(renderSubmission && renderSubmission.type === "render");
+  assert.equal(renderSubmission.input.voiceoverStorageKey, readdirStorageKey(database, generated.body.id));
+
+  await audioClient.post(`/api/video/projects/${projectId}/jobs/render`).send({
+    ...renderSettings([{
+      assetId: clipId,
+      sourceType: "video",
+      startSeconds: 0,
+      endSeconds: 3,
+    }]),
+    subtitleSrt: "1\n00:00:00,000 --> 00:00:04,000\nToo long",
+  }).expect(400);
+  const otherProject = await audioClient.post("/api/projects").send({
+    name: "Other transcription project",
+    location: "Hyderabad, India",
+    category: "other",
+  }).expect(201);
+  await audioClient.post(`/api/video/projects/${otherProject.body.id}/transcriptions`)
+    .send({ assetId: generated.body.id }).expect(404);
 });
 
 function renderSettings(clips: Array<{
@@ -252,6 +351,13 @@ function renderSettings(clips: Array<{
     saturation: 1,
     musicAssetId: null,
     musicVolume: 0.6,
+    voiceoverAssetId: null,
+    voiceoverVolume: 1,
+    includeSourceAudio: true,
+    sourceAudioVolume: 1,
+    cleanAudio: false,
+    normalizeAudio: false,
+    subtitleSrt: "",
     textOverlay: "",
     textPosition: "bottom",
     includeBrandLogo: false,

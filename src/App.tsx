@@ -13,6 +13,7 @@ import ProjectWorkspacePage from "./pages/ProjectWorkspacePage";
 import ProjectsPage from "./pages/ProjectsPage";
 import SettingsPage from "./pages/SettingsPage";
 import VideoStudioPage from "./pages/VideoStudioPage";
+import SocialPublishingPage from "./pages/SocialPublishingPage";
 import ApprovalCenterPage from "./pages/ApprovalCenterPage";
 import type { AuthUser, Project } from "../server/types";
 
@@ -163,6 +164,7 @@ function App() {
       onInitialCampaignOpened={clearCampaignToOpen}
     />;
     if (section === "video") return <VideoStudioPage />;
+    if (section === "social") return <SocialPublishingPage isAdmin={user.role === "admin"} />;
     if (section === "approvals") return <ApprovalCenterPage
       onOpenProject={(projectId) => void openProjectById(projectId)}
       onNavigate={(nextSection) => setSection(nextSection)}
